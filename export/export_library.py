@@ -185,6 +185,17 @@ class Exporter:
                 "id": hit["browseId"], "name": real, "thumb": best_thumb(art.get("thumbnails")),
                 "subscribed": True, "shuffleId": art.get("shuffleId"), "radioId": art.get("radioId"),
             }
+            # Top songs: YT Music's own "popular" playlist for the artist + its first tracks
+            top = art.get("songs") or {}
+            top_id = top.get("browseId") or ""
+            if top_id.startswith("VL"):
+                top_id = top_id[2:]
+            top_tracks = []
+            for t in top.get("results") or []:
+                tr = self.add_track(t, fromTop=True)
+                if tr:
+                    top_tracks.append(tr["id"])
+            self.artists[real.strip().lower()].update({"topSongsId": top_id or None, "top": top_tracks})
             releases = []
             for kind in (("albums", "singles") if singles else ("albums",)):
                 sec = art.get(kind) or {}

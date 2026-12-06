@@ -1,0 +1,51 @@
+name: Artist requests
+
+# The Pod app opens an issue titled "add-artist: Name" or "remove-artist: Name".
+# Only issues opened by the repo owner are acted on.
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+jobs:
+  handle:
+    if: >-
+      github.event.issue.user.login == github.repository_owner &&
+      (startsWith(github.event.issue.title, 'add-artist:') || startsWith(github.event.issue.title, 'remove-artist:'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update artists.txt
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        run: python3 .github/scripts/artist_request.py
+
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artists.txt
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git commit -m "Artist request #${{ github.event.issue.number }}"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main && git push && break
+            sleep $((RANDOM % 10 + 3))
+          done
+
+      - name: Rebuild catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog.yml --ref main -R ${{ github.repository }}
+
+      - name: Close the request
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh issue view ${{ github.event.issue.number }} -R ${{ github.repository }} --json state -q .state)
+          if [ "$state" = "OPEN" ]; then gh issue close ${{ github.event.issue.number }} -R ${{ github.repository }}; fi

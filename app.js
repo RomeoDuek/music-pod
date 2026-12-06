@@ -40,6 +40,8 @@ const DEFAULT_SETTINGS = {
   openMode: 'auto',       // auto | app | web
   continueMode: 'radio',  // radio | album  (what plays after a song picked from Songs/Artists)
   apiKey: '',
+  ghToken: '',
+  showVariants: false,
   sorts: {}
 };
 const S = {
@@ -49,13 +51,15 @@ const S = {
   overrides: {},                                 // id -> {title, artists, album, year}
   hidden: [],                                    // ids hidden by the user
   settings: { ...DEFAULT_SETTINGS },
-  plays: []                                      // recently played
+  plays: [],                                     // recently played
+  pending: []                                    // artist add/remove requests waiting for the catalog
 };
 let M = null; // derived model
 
 async function loadState() {
-  const [synced, manual, overrides, hidden, settings, plays, catalog] = await Promise.all(
-    ['synced', 'manual', 'overrides', 'hidden', 'settings', 'plays', 'catalog'].map(kvGet));
+  const [synced, manual, overrides, hidden, settings, plays, catalog, pending] = await Promise.all(
+    ['synced', 'manual', 'overrides', 'hidden', 'settings', 'plays', 'catalog', 'pending'].map(kvGet));
+  if (pending) S.pending = pending;
   if (synced) S.synced = synced;
   if (catalog) S.catalog = catalog;
   if (manual) S.manual = { songs: [], albums: [], playlists: [], ...manual };
@@ -71,7 +75,8 @@ const save = {
   overrides: () => kvSet('overrides', S.overrides),
   hidden: () => kvSet('hidden', S.hidden),
   settings: () => kvSet('settings', S.settings),
-  plays: () => kvSet('plays', S.plays)
+  plays: () => kvSet('plays', S.plays),
+  pending: () => kvSet('pending', S.pending)
 };
 
 /* =========================================================
@@ -113,6 +118,15 @@ function toast(msg, ms = 2600) {
 /* =========================================================
    Model
    ========================================================= */
+// Live albums, compilations, and the like
+const VARIANT_RE = /\b(live|unplugged|in concert|greatest hits|best of|the very best|hits|collection|anthology|essentials?|compilation|bbc sessions|tour)\b|הופעה|בהופעה|לייב|האוסף|המיטב|הלהיטים|\(live\)/i;
+// "(Deluxe Edition)", "[2011 Remaster]", " - Remastered 2009" ...
+const EDITION_RE = /\s*[\(\[][^\)\]]*(deluxe|remaster|edition|expanded|anniversary|bonus|version|mono|stereo|reissue|mix|דה לוקס|מהדורה|מהדורת)[^\)\]]*[\)\]]|\s+-\s+[^-]*(remaster|edition|deluxe|version|mono|stereo|mix)[^-]*$/ig;
+const LIVE_TITLE_RE = /\b(live|demo|acoustic|instrumental|karaoke|remix|edit|session)\b|\(live/i;
+const baseTitle = t => norm((t || '').replace(EDITION_RE, ''));
+// Song identity: drop "(Live at …)", "(2011 Remaster)", "(feat. …)", " - Live", etc.
+const SONG_TAG_RE = /\s*[\(\[][^\)\]]*\b(live|remaster(ed)?|mix|version|edit|mono|stereo|demo|acoustic|feat|ft|with|from|session|take|bbc|recorded|instrumental)\b[^\)\]]*[\)\]]/ig;
+const baseSong = t => norm((t || '').replace(EDITION_RE, '').replace(SONG_TAG_RE, '').replace(/\s+-\s+.*$/, '')).replace(/[’'`]/g, '').replace(/\s+/g, ' ');
 function buildModel() {
   const EMPTY = { songs: [], albums: [], artists: [], playlists: [] };
   const a = S.synced || EMPTY, c = S.catalog || EMPTY;
@@ -187,6 +201,47 @@ function buildModel() {
     s.lib = !!(s.inLibrary || s.liked || s.manual || (s.fromAlbum && al && al.saved !== false));
   }
 
+  // ---- Variants: live albums, compilations, and extra editions of the same album ----
+  // Judged by content, not just titles: a live album is mostly live tracks; a compilation or reissue
+  // is mostly songs that already appeared on an earlier album by the same artist.
+  const artistOf = a => norm((a.artists || [])[0]);
+  const keyOf = (s, a) => baseSong(s.title) + '|' + (a && a.listedArtist ? artistOf(a) : norm((s.artists || [])[0]));
+  const byArtist = new Map();
+  for (const a of albums.values()) {
+    const ts = a.trackIds.map(id => songs.get(id));
+    a.keys = ts.map(t => keyOf(t, a));
+    const liveTracks = ts.filter(t => LIVE_TITLE_RE.test(t.title || '')).length;
+    a.liveComp = VARIANT_RE.test(a.title || '') || /live/i.test(a.type || '') || (ts.length >= 3 && liveTracks / ts.length >= 0.5 && ts.length - liveTracks < 8); // a big deluxe set with a full studio album inside is not a live album
+    a.edition = baseTitle(a.title) !== norm(a.title);
+    a.variant = a.liveComp;
+    if (!byArtist.has(artistOf(a))) byArtist.set(artistOf(a), []);
+    byArtist.get(artistOf(a)).push(a);
+  }
+  for (const list of byArtist.values()) {
+    list.sort((x, y) => (x.year || 9999) - (y.year || 9999) || (x.edition - y.edition) || (x.trackIds.length - y.trackIds.length));
+    const seen = new Set();
+    for (const a of list) {
+      if (!a.variant && a.keys.length >= 3) {
+        const overlap = a.keys.filter(k => seen.has(k)).length / a.keys.length;
+        if (overlap >= 0.5) a.variant = true;
+      }
+      if (!a.variant) a.keys.forEach(k => seen.add(k));
+    }
+  }
+
+  // A track that sits on several albums (original + compilations) belongs to the best one: a non-variant, earliest album
+  const owners = new Map();
+  for (const a of albums.values()) a.trackIds.forEach((id, i) => {
+    if (!owners.has(id)) owners.set(id, []);
+    owners.get(id).push([a, i]);
+  });
+  for (const [id, list] of owners) if (list.length > 1) {
+    list.sort(([x], [y]) => (x.variant - y.variant) || (x.year || 9999) - (y.year || 9999));
+    const [best, i] = list[0];
+    const t = songs.get(id);
+    if (t.albumId !== best.id) { t.albumId = best.id; t.album = best.title; t.track = i + 1; if (best.year) t.year = best.year; }
+  }
+
   // Artists (grouped by primary artist name)
   const artists = new Map();
   const artistInfo = new Map((lib.artists || []).map(a => [norm(a.name), a]));
@@ -195,30 +250,68 @@ function buildModel() {
     let a = artists.get(k);
     if (!a) {
       const info = artistInfo.get(k) || {};
-      a = { key: k, name: name || 'Unknown Artist', id: info.id, thumb: info.thumb, subscribed: !!info.subscribed, shuffleId: info.shuffleId, albums: [], songs: [] };
+      a = { key: k, name: name || 'Unknown Artist', id: info.id, thumb: info.thumb, subscribed: !!info.subscribed,
+            listed: !!info.shuffleId || !!info.topSongsId, shuffleId: info.shuffleId, topSongsId: info.topSongsId,
+            top: (info.top || []).filter(id => songs.has(id)), albums: [], songs: [], songsAll: [] };
       artists.set(k, a);
     }
     return a;
   };
+  const songArtist = s => { const al = s.albumId && albums.get(s.albumId); return al && al.listedArtist ? (al.artists || [])[0] : (s.artists || [])[0]; };
   for (const a of albums.values()) {
     if (!a.trackIds.some(id => songs.get(id).lib) && a.saved === false) continue;
     getArtist((a.artists || [])[0]).albums.push(a);
   }
-  for (const s of songs.values()) if (s.lib) {
-    // Tracks of albums pulled in for a listed artist belong to that artist, whatever the track credits say
-    const al = s.albumId && albums.get(s.albumId);
-    getArtist(al && al.listedArtist ? (al.artists || [])[0] : (s.artists || [])[0]).songs.push(s);
-  }
   for (const info of artistInfo.values()) if (info.subscribed) getArtist(info.name);
-  for (const a of artists.values()) if (!a.thumb) a.thumb = (a.albums[0] || {}).thumb || (a.songs[0] || {}).thumb;
+
+  // Hide variants unless asked; but never hide an artist's whole catalogue (e.g. a comedian with only live albums)
+  const showV = !!S.settings.showVariants;
+  for (const ar of artists.values()) {
+    const allVariant = ar.albums.length > 0 && ar.albums.every(a => a.variant);
+    for (const a of ar.albums) a.hiddenV = !showV && a.variant && !allVariant && !a.manual;
+  }
+
+  // Songs: hide tracks of hidden albums (unless you liked/added them) and keep one version of each song
+  for (const s of songs.values()) {
+    const al = s.albumId && albums.get(s.albumId);
+    s.personal = !!(s.inLibrary || s.liked || s.manual);
+    s.hiddenV = !!(al && al.hiddenV) && !s.personal;
+    s.dup = false;
+  }
+  const groups = new Map();
+  for (const s of songs.values()) if (s.lib && !s.hiddenV) {
+    const k = keyOf(s, s.albumId && albums.get(s.albumId));
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  const score = s => {
+    const al = s.albumId && albums.get(s.albumId);
+    return (s.personal ? 100 : 0) + (al && !al.variant ? 20 : 0) + (LIVE_TITLE_RE.test(s.title || '') ? 0 : 10) + (al && /album/i.test(al.type || 'album') ? 5 : 0);
+  };
+  for (const g of groups.values()) if (g.length > 1) {
+    g.sort((x, y) => score(y) - score(x) || (x.year || 9999) - (y.year || 9999));
+    g.slice(1).forEach(s => { s.dup = true; });
+  }
+  for (const s of songs.values()) s.visible = s.lib && !s.hiddenV && !s.dup;
+  for (const s of songs.values()) if (s.lib) {
+    const ar = getArtist(songArtist(s));
+    ar.songsAll.push(s);
+    if (s.visible) ar.songs.push(s);
+  }
+  for (const a of artists.values()) {
+    a.albumsVisible = a.albums.filter(x => !x.hiddenV);
+    a.albumsHidden = a.albums.filter(x => x.hiddenV);
+    if (!a.thumb) a.thumb = (a.albumsVisible[0] || a.albums[0] || {}).thumb || (a.songs[0] || {}).thumb;
+  }
 
   // Playlists
   const playlists = [...(lib.playlists || []), ...(S.manual.playlists || []).map(p => ({ ...p, manual: true }))]
     .filter(p => !hidden.has(p.id))
     .map(p => ({ ...p, ...(S.overrides[p.id] || {}), trackIds: (p.tracks || []).filter(id => songs.has(id)) }));
 
-  // Album list shown in Albums: saved albums + albums that hold at least one library song
-  const albumList = [...albums.values()].filter(a => a.saved !== false || a.manual || a.trackIds.some(id => songs.get(id).lib));
+  // Albums: saved albums + albums that hold at least one library song
+  const albumAll = [...albums.values()].filter(a => a.saved !== false || a.manual || a.trackIds.some(id => songs.get(id).lib));
+  const albumList = albumAll.filter(a => !a.hiddenV);
 
   // Years
   const years = new Map();
@@ -227,14 +320,15 @@ function buildModel() {
     if (!years.has(y)) years.set(y, { year: y, albums: [], songs: [] });
     years.get(y).albums.push(a);
   }
-  for (const s of songs.values()) if (s.lib && s.year && !(s.albumId && albums.get(s.albumId) && albums.get(s.albumId).year)) {
+  for (const s of songs.values()) if (s.visible && s.year && !(s.albumId && albums.get(s.albumId) && albums.get(s.albumId).year)) {
     const y = String(s.year);
     if (!years.has(y)) years.set(y, { year: y, albums: [], songs: [] });
     years.get(y).songs.push(s);
   }
 
   const libSongs = [...songs.values()].filter(s => s.lib);
-  M = { songs, albums, albumList, artists, playlists, years, libSongs };
+  const visSongs = libSongs.filter(s => s.visible);
+  M = { songs, albums, albumAll, albumList, artists, playlists, years, libSongs, visSongs };
 }
 
 // Lower = more recent. Things added in the app float to the top.
@@ -288,17 +382,35 @@ function playAlbum(a) {
 }
 function playPlaylist(p) { openInYTM({ list: p.id }, { type: 'playlist', id: p.id }); }
 
+const YT_PKG = 'com.google.android.youtube';
+function shuffleRandomArtist() {
+  const ars = [...M.artists.values()].filter(a => a.shuffleId);
+  if (!ars.length) return toast('No artists with a YT Music shuffle yet');
+  const a = ars[Math.floor(Math.random() * ars.length)];
+  toast('Shuffling ' + a.name, 2500);
+  openInYTM({ list: a.shuffleId }, null);
+}
+function shuffleMix(n = 50) {
+  // YouTube can turn a list of video ids into a temporary playlist. Only the YouTube app/site supports it, not YT Music.
+  const pool = M.visSongs.length ? M.visSongs : M.libSongs;
+  if (!pool.length) return toast('Your library is empty');
+  const pick = [...pool].sort(() => Math.random() - 0.5).slice(0, n).map(x => x.id);
+  const https = 'https://www.youtube.com/watch_videos?video_ids=' + pick.join(',');
+  const mode = S.settings.openMode;
+  if (mode === 'app' || (mode === 'auto' && isAndroid))
+    location.href = 'intent://' + https.replace(/^https:\/\//, '') + '#Intent;scheme=https;package=' + YT_PKG + ';S.browser_fallback_url=' + encodeURIComponent(https) + ';end';
+  else window.open(https, '_blank', 'noopener');
+}
 function shuffleSongs() {
   const liked = M.libSongs.filter(s => s.liked);
-  if (liked.length) {
-    const s = liked[Math.floor(Math.random() * liked.length)];
-    toast('Opening your Likes from a random song — tap shuffle in YT Music for a full shuffle', 4500);
-    return openInYTM({ v: s.id, list: 'LM' }, { type: 'song', id: s.id });
-  }
-  if (!M.libSongs.length) return toast('Your library is empty');
-  const s = M.libSongs[Math.floor(Math.random() * M.libSongs.length)];
-  toast('Random start — YT Music picks what comes next', 3500);
-  openInYTM({ v: s.id }, { type: 'song', id: s.id });
+  sheet('Shuffle', [
+    { label: '⤮  Random artist — YT Music', run: shuffleRandomArtist },
+    { label: '⤮  50 random songs — YouTube app', run: () => shuffleMix(50) },
+    liked.length && { label: '⤮  My likes — YT Music', run: () => {
+      const x = liked[Math.floor(Math.random() * liked.length)];
+      openInYTM({ v: x.id, list: 'LM' }, { type: 'song', id: x.id });
+    } }
+  ]);
 }
 
 /* =========================================================
@@ -504,9 +616,10 @@ function listView(node, opt) {
 /* =========================================================
    Item actions (long-press)
    ========================================================= */
-function songActions(s, ctx) {
+function songActions(s, ctx, extra = []) {
   const al = s.albumId && M.albums.get(s.albumId);
   sheet(s.title, [
+    ...extra,
     { label: '▶  Play', run: () => playSong(s, ctx) },
     al && !(ctx && ctx.type === 'album') && { label: 'Go to album', run: () => push(albumScreen(al)) },
     { label: 'Go to artist', run: () => { const a = M.artists.get(norm((s.artists || [])[0]) || 'unknown artist'); if (a) push(artistScreen(a)); } },
@@ -515,8 +628,9 @@ function songActions(s, ctx) {
              : { label: 'Hide from library', run: () => hideItem(s.id) }
   ]);
 }
-function albumActions(a) {
+function albumActions(a, extra = []) {
   sheet(a.title, [
+    ...extra,
     { label: '▶  Play album', run: () => playAlbum(a) },
     { label: 'Go to artist', run: () => { const ar = M.artists.get(norm((a.artists || [])[0]) || 'unknown artist'); if (ar) push(artistScreen(ar)); } },
     !a.pseudo && { label: 'Edit info', run: () => editItem(a, 'album') },
@@ -572,7 +686,11 @@ const albumRow = a => row({
 });
 const artistRow = a => row({
   title: a.name, art: a.thumb, round: true, chev: true,
-  sub: [a.albums.length && plural(a.albums.length, 'album'), a.songs.length && plural(a.songs.length, 'song')].filter(Boolean).join(', ') || (a.subscribed ? 'Subscribed' : ''),
+  onLong: a.listed ? () => sheet(a.name, [
+    { label: 'Open', run: () => push(artistScreen(a)) },
+    { label: '✕  Remove from my artists', run: () => S.settings.ghToken ? requestArtist('remove', a.name) : tokenHelp(() => requestArtist('remove', a.name)) }
+  ]) : null,
+  sub: [a.albumsVisible.length && plural(a.albumsVisible.length, 'album'), a.songs.length && plural(a.songs.length, 'song')].filter(Boolean).join(', ') || (a.subscribed ? 'Subscribed' : ''),
   onTap: () => push(artistScreen(a))
 });
 const playlistRow = p => row({
@@ -591,7 +709,7 @@ function homeScreen() {
     build(node) {
       const s = scrollArea(node);
       const flow = el('div', { class: 'flow' });
-      const covers = M.albumList.filter(a => a.thumb);
+      const covers = M.albumList.filter(a => a.thumb && !a.variant);
       if (covers.length) {
         const pick = () => covers[Math.floor(Math.random() * covers.length)];
         const a1 = img(null, ''), a2 = img(null, ''); const cap = el('div', { class: 'cap' });
@@ -609,6 +727,7 @@ function homeScreen() {
       s.append(flow);
       s.append(
         row({ title: 'Music', big: true, chev: true, onTap: () => push(musicScreen()) }),
+        row({ title: 'Search', big: true, chev: true, onTap: () => push(searchScreen()) }),
         row({ title: 'Shuffle Songs', big: true, onTap: shuffleSongs }),
         row({ title: 'Recently Played', big: true, chev: true, onTap: () => push(playsScreen()) }),
         row({ title: 'Add Music', big: true, chev: true, onTap: () => push(addScreen()) }),
@@ -631,7 +750,7 @@ function musicScreen() {
         row({ title: 'Playlists', big: true, chev: true, val: M.playlists.length || null, onTap: () => push(playlistsScreen()) }),
         row({ title: 'Artists', big: true, chev: true, val: M.artists.size || null, onTap: () => push(artistsScreen()) }),
         row({ title: 'Albums', big: true, chev: true, val: M.albumList.length || null, onTap: () => push(albumsScreen()) }),
-        row({ title: 'Songs', big: true, chev: true, val: M.libSongs.length || null, onTap: () => push(songsScreen()) }),
+        row({ title: 'Songs', big: true, chev: true, val: M.visSongs.length || null, onTap: () => push(songsScreen()) }),
         row({ title: 'Years', big: true, chev: true, val: M.years.size || null, onTap: () => push(yearsScreen()) }),
         row({ title: 'Recently Added', big: true, chev: true, onTap: () => push(recentScreen()) })
       );
@@ -659,10 +778,10 @@ function songsScreen() {
         key: 'songs', items: () => [...M.songs.values()],
         sorts: SONG_SORTS, search: songSearch, row: songRow(null),
         chips: [
-          { id: 'lib', label: 'Library', test: s => s.lib },
+          { id: 'lib', label: 'Library', test: s => s.visible },
           { id: 'liked', label: 'Liked', test: s => s.liked },
           { id: 'mine', label: 'Added by me', test: s => s.manual },
-          { id: 'all', label: 'Everything', test: () => true }
+          { id: 'versions', label: 'All versions', test: s => s.lib }
         ],
         empty: 'No songs yet. Import your library in Settings.'
       });
@@ -674,7 +793,7 @@ function recentScreen() {
     title: 'Recently Added',
     build(node) {
       listView(node, {
-        key: 'recent', items: () => M.libSongs,
+        key: 'recent', items: () => M.visSongs,
         sorts: [{ id: 'recent', label: 'Newest first', cmp: (a, b) => recentKey(a) - recentKey(b) },
                 { id: 'old', label: 'Oldest first', cmp: (a, b) => recentKey(b) - recentKey(a) }],
         search: songSearch, row: songRow(null)
@@ -688,7 +807,7 @@ function albumsScreen(filterFn, title = 'Albums', key = 'albums') {
     title,
     build(node) {
       listView(node, {
-        key, items: () => filterFn ? M.albumList.filter(filterFn) : M.albumList,
+        key, items: () => filterFn ? M.albumAll.filter(filterFn) : M.albumAll,
         sorts: [
           { id: 'title', label: 'Title A–Z', cmp: byName(a => a.title), letter: a => a.title },
           { id: 'artist', label: 'Artist', cmp: (a, b) => byName(x => (x.artists || [])[0])(a, b) || (a.year || 0) - (b.year || 0), letter: a => (a.artists || [])[0] },
@@ -698,9 +817,9 @@ function albumsScreen(filterFn, title = 'Albums', key = 'albums') {
           { id: 'size', label: 'Most tracks', cmp: (a, b) => b.trackIds.length - a.trackIds.length }
         ],
         chips: [
-          { id: 'all', label: 'All', test: () => true },
-          { id: 'saved', label: 'Saved albums', test: a => a.saved === true || (a.manual && !a.pseudo) },
-          { id: 'single', label: 'Singles & EPs', test: a => /single|ep/i.test(a.type || '') },
+          { id: 'all', label: 'Albums', test: a => !a.hiddenV },
+          { id: 'single', label: 'Singles & EPs', test: a => !a.hiddenV && /single|ep/i.test(a.type || '') },
+          { id: 'variants', label: 'Live & compilations', test: a => a.variant },
           { id: 'mine', label: 'Added by me', test: a => a.manual }
         ],
         search: a => [a.title, joinArtists(a.artists), a.year].join(' '),
@@ -719,14 +838,22 @@ function artistsScreen() {
         sorts: [
           { id: 'name', label: 'Name A–Z', cmp: byName(a => a.name), letter: a => a.name },
           { id: 'songs', label: 'Most songs', cmp: (a, b) => b.songs.length - a.songs.length },
-          { id: 'albums', label: 'Most albums', cmp: (a, b) => b.albums.length - a.albums.length }
+          { id: 'albums', label: 'Most albums', cmp: (a, b) => b.albumsVisible.length - a.albumsVisible.length }
         ],
         chips: [
           { id: 'all', label: 'All', test: () => true },
           { id: 'sub', label: 'Subscribed', test: a => a.subscribed },
           { id: 'albums', label: 'With albums', test: a => a.albums.length > 0 }
         ],
-        search: a => a.name, row: artistRow, empty: 'No artists yet.'
+        search: a => a.name, empty: 'No artists yet.',
+        header: () => el('div', {},
+          row({ title: '＋  Add artist', onTap: addArtistDialog }),
+          ...S.pending.map(p => row({ title: (p.kind === 'add' ? '⏳ Adding ' : '⏳ Removing ') + p.name, sub: 'Usually 3–5 minutes',
+            onLong: () => sheet(p.name, [{ label: 'Stop waiting for this', run: () => { S.pending = S.pending.filter(x => x !== p); save.pending(); refreshAll(); } }]) }))),
+        row: a => {
+          const r = artistRow(a);
+          return r;
+        }
       });
     }
   };
@@ -739,14 +866,54 @@ function artistScreen(a) {
       const s = scrollArea(node);
       s.append(el('div', { class: 'hero' }, img(a.thumb, 'round'),
         el('div', {}, el('div', { class: 't', dir: 'auto' }, a.name),
-          el('div', { class: 'sub' }, [plural(a.albums.length, 'album'), plural(a.songs.length, 'song')].join(' · ')),
+          el('div', { class: 'sub' }, [plural(a.albumsVisible.length, 'album'), plural(a.songs.length, 'song')].join(' · ')),
           el('div', { class: 'btns' },
-            a.shuffleId ? el('button', { class: 'pbtn', onclick: () => openInYTM({ list: a.shuffleId }, null) }, '⤮ Shuffle') : null,
+            a.topSongsId ? el('button', { class: 'pbtn', onclick: () => openInYTM({ list: a.topSongsId }, null) }, '▶ Top Songs') : null,
+            a.shuffleId ? el('button', { class: 'pbtn' + (a.topSongsId ? ' alt' : ''), onclick: () => openInYTM({ list: a.shuffleId }, null) }, '⤮ Shuffle') : null,
             !a.shuffleId && a.songs.length ? el('button', { class: 'pbtn', onclick: () => { const x = a.songs[Math.floor(Math.random() * a.songs.length)]; toast('Random song by ' + a.name); playSong(x); } }, 'Random song') : null,
-            a.id ? el('button', { class: 'pbtn alt', onclick: () => openInYTM({ browse: a.id }) }, 'Open in YT Music') : null))));
+            a.id ? el('button', { class: 'pbtn alt', onclick: () => openInYTM({ browse: a.id }) }, 'YT Music') : null))));
+      if (a.top && a.top.length) {
+        s.append(el('div', { class: 'section' }, 'Popular'));
+        const ctx = a.topSongsId ? { type: 'playlist', id: a.topSongsId } : null;
+        a.top.forEach((id, i) => { const t = M.songs.get(id); if (t) s.append(row({ num: i + 1, title: t.title, art: t.thumb, sub: t.album || null, val: fmtDur(t.duration), onTap: () => playSong(t, ctx), onLong: () => songActions(t, ctx) })); });
+      }
       if (a.songs.length) s.append(row({ title: 'All Songs', chev: true, val: a.songs.length, onTap: () => push(songListScreen(a.name, () => a.songs, 'artistSongs')) }));
-      const albums = [...a.albums].sort((x, y) => (y.year || 0) - (x.year || 0));
+      const albums = [...a.albumsVisible].sort((x, y) => (y.year || 0) - (x.year || 0));
       if (albums.length) { s.append(el('div', { class: 'section' }, 'Albums')); albums.forEach(al => s.append(albumRow(al))); }
+      if (a.albumsHidden.length) s.append(row({ title: 'Live, compilations & other editions', chev: true, val: a.albumsHidden.length,
+        onTap: () => push(simpleAlbums(a.name + ' — more', a.albumsHidden)) }));
+    }
+  };
+}
+function simpleAlbums(title, list) {
+  return { title, build(node) { const s = scrollArea(node); [...list].sort((x, y) => (y.year || 0) - (x.year || 0)).forEach(al => s.append(albumRow(al))); } };
+}
+
+/* ---------- global search ---------- */
+function searchScreen() {
+  return {
+    title: 'Search',
+    build(node) {
+      const input = el('input', { type: 'search', placeholder: 'Artists, albums, songs', dir: 'auto', enterkeyhint: 'search' });
+      node.append(el('div', { class: 'tool' }, input));
+      const s = scrollArea(node);
+      const rank = (text, q) => { const t = norm(text); return t === q ? 0 : t.startsWith(q) ? 1 : t.split(/\s+/).some(w => w.startsWith(q)) ? 2 : t.includes(q) ? 3 : -1; };
+      const find = (items, f, q, max) => items.map(x => [x, rank(f(x), q)]).filter(([, r]) => r >= 0)
+        .sort((a, b) => a[1] - b[1] || collator.compare(f(a[0]), f(b[0]))).slice(0, max).map(([x]) => x);
+      let t;
+      const run = () => {
+        const q = norm(input.value); s.innerHTML = '';
+        if (!q) return s.append(el('div', { class: 'note' }, 'Type to search everything in your library.'));
+        const ars = find([...M.artists.values()], a => a.name, q, 5);
+        const als = find(M.albumList, a => a.title, q, 8);
+        const sgs = find(M.visSongs, x => x.title, q, 40);
+        if (!ars.length && !als.length && !sgs.length) return s.append(el('div', { class: 'empty' }, 'No matches.'));
+        if (ars.length) { s.append(el('div', { class: 'section' }, 'Artists')); ars.forEach(a => s.append(artistRow(a))); }
+        if (als.length) { s.append(el('div', { class: 'section' }, 'Albums')); als.forEach(a => s.append(albumRow(a))); }
+        if (sgs.length) { s.append(el('div', { class: 'section' }, 'Songs')); sgs.forEach(x => s.append(songRow(null)(x))); }
+      };
+      input.addEventListener('input', () => { clearTimeout(t); t = setTimeout(run, 150); });
+      run(); setTimeout(() => input.focus(), 300);
     }
   };
 }
@@ -855,12 +1022,18 @@ function playsScreen() {
     title: 'Recently Played',
     build(node) {
       const s = scrollArea(node);
+      const forget = p => ({ label: '✕  Remove from Recently Played', run: () => {
+        S.plays = S.plays.filter(x => !(x.type === p.type && x.id === p.id)); save.plays(); refreshAll(); } });
       const rows = S.plays.map(p => {
-        if (p.type === 'song') { const x = M.songs.get(p.id); return x && songRow(null)(x); }
-        if (p.type === 'album') { const a = M.albums.get(p.id); return a && row({ title: a.title, art: a.thumb, sub: 'Album · ' + joinArtists(a.artists), onTap: () => playAlbum(a), onLong: () => albumActions(a) }); }
-        if (p.type === 'playlist') { const pl = M.playlists.find(x => x.id === p.id); return pl && row({ title: pl.title, art: pl.thumb, sub: 'Playlist', onTap: () => playPlaylist(pl) }); }
+        if (p.type === 'song') { const x = M.songs.get(p.id); return x && row({ title: x.title, art: x.thumb, sub: joinArtists(x.artists) + (x.album ? ' — ' + x.album : ''),
+          onTap: () => playSong(x), onLong: () => songActions(x, null, [forget(p)]) }); }
+        if (p.type === 'album') { const a = M.albums.get(p.id); return a && row({ title: a.title, art: a.thumb, sub: 'Album · ' + joinArtists(a.artists), onTap: () => playAlbum(a), onLong: () => albumActions(a, [forget(p)]) }); }
+        if (p.type === 'playlist') { const pl = M.playlists.find(x => x.id === p.id); return pl && row({ title: pl.title, art: pl.thumb, sub: 'Playlist', onTap: () => playPlaylist(pl), onLong: () => sheet(pl.title, [forget(p)]) }); }
       }).filter(Boolean);
-      if (rows.length) s.append(...rows); else s.append(el('div', { class: 'empty' }, 'Nothing played from here yet.'));
+      if (rows.length) {
+        s.append(...rows);
+        s.append(row({ title: 'Clear Recently Played', onTap: () => sheet('Clear the whole list?', [{ label: 'Clear', run: () => { S.plays = []; save.plays(); refreshAll(); } }]) }));
+      } else s.append(el('div', { class: 'empty' }, 'Nothing played from here yet.'));
     }
   };
 }
@@ -1131,7 +1304,12 @@ function settingsScreen() {
     build(node) {
       const s = scrollArea(node);
       const lib = S.synced;
-      s.append(el('div', { class: 'section' }, 'Library'),
+      s.append(el('div', { class: 'section' }, 'Artists'),
+        el('div', { class: 'note' }, S.catalog
+          ? `${(S.catalog.artists || []).length} artists · ${(S.catalog.albums || []).length} albums, updated ${new Date(S.catalog.exportedAt).toLocaleString()}. Add artists from Music → Artists → ＋ Add artist. New releases are picked up every Monday.`
+          : 'No artist catalog yet. Add artists from Music → Artists → ＋ Add artist.'),
+        row({ title: 'Check for updates now', chev: true, onTap: () => syncCatalog(true) }),
+        el('div', { class: 'section' }, 'Library'),
         row({ title: 'Import library.json / backup', chev: true, onTap: importFile }),
         el('div', { class: 'note' }, lib
           ? `Synced ${lib.exportedAt ? new Date(lib.exportedAt).toLocaleString() : ''}. ${M.libSongs.length.toLocaleString()} songs · ${M.albumList.length} albums · ${M.artists.size} artists · ${M.playlists.length} playlists. Re-importing replaces the synced part only; things you added, edited or hid here are kept.`
@@ -1145,9 +1323,16 @@ function settingsScreen() {
         row({ title: 'After a song from Songs', val: CONT[S.settings.continueMode], onTap: () => cycle('continueMode', ['radio', 'album'], CONT) }),
         el('div', { class: 'note' }, 'Auto opens the YT Music app on Android and the website elsewhere. Songs picked inside an album or playlist always continue with that album or playlist.'),
 
+        el('div', { class: 'section' }, 'Albums'),
+        row({ title: 'Live albums & compilations', val: S.settings.showVariants ? 'Shown' : 'Hidden', onTap: () => {
+          S.settings.showVariants = !S.settings.showVariants; save.settings(); buildModel(); refreshAll(); } }),
+        el('div', { class: 'note' }, 'When hidden, live albums, greatest-hits collections and extra editions (deluxe, remastered) of albums you already have are tucked away, and each song shows once. Find them under Albums → Live & compilations, or at the bottom of each artist page.'),
+
         el('div', { class: 'section' }, 'Look'),
         row({ title: 'Theme', val: THEME[S.settings.theme], onTap: () => cycle('theme', ['silver', 'black'], THEME) }),
 
+        row({ title: 'GitHub key (for adding artists)', val: S.settings.ghToken ? '••••' + S.settings.ghToken.slice(-4) : 'Not set', chev: true,
+          onTap: () => S.settings.ghToken ? askToken() : tokenHelp() }),
         el('div', { class: 'section' }, 'Add Music'),
         row({ title: 'YouTube API key', val: S.settings.apiKey ? '••••' + S.settings.apiKey.slice(-4) : 'Not set', chev: true,
           onTap: () => formSheet('YouTube Data API v3 key', [{ key: 'k', label: 'API key', value: S.settings.apiKey }], v => {
@@ -1183,13 +1368,85 @@ async function syncCatalog(manual) {
       if (S.catalog && S.catalog.exportedAt === j.exportedAt) { if (manual) toast('Artists are up to date'); return; }
       const before = S.catalog ? (S.catalog.artists || []).length : 0;
       S.catalog = j; await save.catalog();
-      buildModel(); refreshAll();
+      buildModel(); refreshAll(); checkPending();
       const n = (j.artists || []).length;
       toast(manual || !before ? `Artist catalog loaded: ${n} artists, ${(j.albums || []).length} albums` : `Artist catalog updated (${n} artists)`, 3500);
       return;
     } catch (e) { /* offline or not built yet: try next */ }
   }
   if (manual) toast('Couldn’t reach the artist catalog (offline?)');
+}
+
+/* =========================================================
+   Add / remove artists from the app
+   The app opens a tiny GitHub issue ("add-artist: Name"); a GitHub Action edits artists.txt,
+   rebuilds catalog.json, and the app picks it up. The key only allows creating issues.
+   ========================================================= */
+const REPO = 'RomeoDuek/music-pod';
+const listedNames = () => new Set(((S.catalog && S.catalog.artists) || []).map(a => norm(a.name)));
+
+function askToken(then) {
+  formSheet('GitHub key for adding artists', [{ key: 'k', label: 'Paste the key (starts with github_pat_)', value: S.settings.ghToken }], v => {
+    S.settings.ghToken = v.k.trim(); save.settings(); refreshAll();
+    if (S.settings.ghToken && then) then();
+  });
+}
+function addArtistDialog() {
+  if (!S.settings.ghToken) return tokenHelp(addArtistDialog);
+  formSheet('Add artist', [{ key: 'n', label: 'Artist name, as YT Music shows it' }], v => { if (v.n) requestArtist('add', v.n); });
+}
+function tokenHelp(then) {
+  sheet('One-time setup: let Pod add artists', [
+    { label: 'I have a key — paste it', run: () => askToken(then) },
+    { label: 'How do I get a key? (opens GitHub)', run: () => {
+      toast('Repository: music-pod only · Permissions: Issues → Read and write · then Generate', 7000);
+      window.open('https://github.com/settings/personal-access-tokens/new?name=Pod+app&description=Lets+the+Pod+app+add+artists&target_name=RomeoDuek&expires_in=366&issues=write', '_blank', 'noopener');
+    } }
+  ]);
+}
+async function requestArtist(kind, name) {
+  name = name.replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (!name) return;
+  const have = listedNames().has(norm(name));
+  if (kind === 'add' && have) return toast(name + ' is already in your artists');
+  if (S.pending.some(p => norm(p.name) === norm(name) && p.kind === kind)) return toast('Already on its way');
+  try {
+    const headers = { Authorization: 'Bearer ' + S.settings.ghToken, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' };
+    const r = await fetch(`https://api.github.com/repos/${REPO}/issues`, { method: 'POST', headers,
+      body: JSON.stringify({ title: `${kind}-artist: ${name}`, body: 'Sent from the Pod app.' }) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401 || r.status === 403) { toast('GitHub refused the key — check it in Settings', 5000); return; }
+    if (!r.ok) throw new Error(j.message || 'HTTP ' + r.status);
+    // close it right away so GitHub doesn't send you notifications; the Action still runs
+    fetch(`https://api.github.com/repos/${REPO}/issues/${j.number}`, { method: 'PATCH', headers, body: JSON.stringify({ state: 'closed' }) }).catch(() => {});
+    S.pending.push({ kind, name, at: Date.now(), catalogAt: S.catalog && S.catalog.exportedAt });
+    await save.pending(); refreshAll();
+    toast(kind === 'add' ? `Adding ${name} — takes about 3–5 minutes` : `Removing ${name}…`, 4000);
+    watchPending();
+  } catch (e) { toast('Couldn’t send: ' + e.message, 5000); }
+}
+let pendingTimer = null;
+function checkPending() {
+  if (!S.pending.length) return;
+  const names = listedNames(), now = Date.now(), keep = [];
+  for (const p of S.pending) {
+    const has = names.has(norm(p.name));
+    const rebuilt = S.catalog && S.catalog.exportedAt !== p.catalogAt && new Date(S.catalog.exportedAt).getTime() > p.at;
+    if (p.kind === 'add' && has) toast(`✓ ${p.name} added`);
+    else if (p.kind === 'remove' && !has) toast(`✓ ${p.name} removed`);
+    else if (p.kind === 'add' && rebuilt && now - p.at > 6 * 60e3) toast(`${p.name} wasn’t found on YT Music — check the spelling`, 6000);
+    else if (now - p.at > 30 * 60e3) toast(`${p.name}: no answer from GitHub — try again later`, 5000);
+    else { keep.push(p); continue; }
+  }
+  if (keep.length !== S.pending.length) { S.pending = keep; save.pending(); refreshAll(); }
+}
+function watchPending() {
+  checkPending();
+  if (pendingTimer || !S.pending.length) return;
+  pendingTimer = setInterval(async () => {
+    if (!S.pending.length) { clearInterval(pendingTimer); pendingTimer = null; return; }
+    await syncCatalog(false); checkPending();
+  }, 30000);
 }
 
 /* =========================================================
@@ -1205,7 +1462,7 @@ function applyTheme() {
   buildModel();
   history.replaceState({ depth: 1 }, '');
   push(homeScreen(), { animate: false });
-  syncCatalog();
+  syncCatalog().then(watchPending);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 })();

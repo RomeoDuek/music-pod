@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+Export your YouTube Music library to library.json for the Pod app.
+
+Setup (once):
+    pip install ytmusicapi
+    ytmusicapi browser          # paste request headers, creates browser.json (see README)
+
+Run:
+    python export_library.py                     # full export -> library.json
+    python export_library.py --albums saved      # only fetch details for albums you saved (faster)
+    python export_library.py --albums none       # skip album lookups entirely (fastest, fewer years)
+    python export_library.py --limit 50          # quick test run
+
+Album details are cached in .album_cache.json, so later runs only look up new albums.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+
+try:
+    from ytmusicapi import YTMusic
+except ImportError:
+    sys.exit("ytmusicapi is not installed. Run:  pip install ytmusicapi")
+
+SKIP_PLAYLISTS = {"LM", "SE"}  # Liked Music (exported as liked songs) and Episodes for Later
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def best_thumb(thumbs, size=300):
+    if not thumbs:
+        return None
+    url = max(thumbs, key=lambda t: (t.get("width") or 0))["url"]
+    # googleusercontent URLs can be resized in place
+    return re.sub(r"=w\d+-h\d+[^&?/]*$", f"=w{size}-h{size}-l90-rj", url)
+
+
+def names(artists):
+    return [a.get("name") for a in (artists or []) if a and a.get("name")]
+
+
+def ids(artists):
+    return [a.get("id") for a in (artists or []) if a and a.get("name")]
+
+
+def year_of(v):
+    try:
+        return int(str(v)[:4]) if v else None
+    except ValueError:
+        return None
+
+
+def fetch_all(label, fn, *args, limit=None, **kw):
+    log(f"• {label}…")
+    try:
+        res = fn(*args, limit=limit, **kw)
+    except TypeError:
+        res = fn(*args, limit=limit or 100000, **kw)
+    except Exception as e:  # keep going if one section fails
+        log(f"  ! {label} failed: {e}")
+        return []
+    if isinstance(res, dict):
+        res = res.get("tracks", [])
+    log(f"  {len(res)} found")
+    return res or []
+
+
+class Exporter:
+    def __init__(self, yt, limit, album_mode, cache_path, delay):
+        self.yt, self.limit, self.album_mode, self.delay = yt, limit, album_mode, delay
+        self.cache_path = cache_path
+        self.cache = {}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, encoding="utf-8") as f:
+                    self.cache = json.load(f)
+            except Exception:
+                self.cache = {}
+        self.songs, self.albums, self.artists, self.playlists = {}, {}, {}, []
+
+    # ---------- songs ----------
+    def add_track(self, t, rank=None, **flags):
+        vid = t.get("videoId")
+        if not vid:
+            return None
+        album = t.get("album") or {}
+        s = self.songs.get(vid)
+        if s is None:
+            s = {
+                "id": vid,
+                "title": t.get("title") or "Untitled",
+                "artists": names(t.get("artists")) or ["Unknown Artist"],
+                "artistIds": ids(t.get("artists")),
+                "album": album.get("name"),
+                "albumId": album.get("id"),
+                "duration": t.get("duration_seconds"),
+                "thumb": best_thumb(t.get("thumbnails"), 226),
+            }
+            self.songs[vid] = s
+        if rank is not None and (s.get("rank") is None or rank < s["rank"]):
+            s["rank"] = rank
+        for k, v in flags.items():
+            if v:
+                s[k] = True
+        if t.get("trackNumber") and not s.get("track"):
+            s["track"] = t["trackNumber"]
+        return s
+
+    # ---------- albums ----------
+    def album_details(self, browse_id):
+        if browse_id in self.cache:
+            return self.cache[browse_id]
+        try:
+            a = self.yt.get_album(browse_id)
+        except Exception as e:
+            log(f"  ! album {browse_id}: {e}")
+            return None
+        slim = {
+            "title": a.get("title"),
+            "type": a.get("type"),
+            "artists": names(a.get("artists")),
+            "artistIds": ids(a.get("artists")),
+            "year": year_of(a.get("year")),
+            "playlistId": a.get("audioPlaylistId"),
+            "thumb": best_thumb(a.get("thumbnails")),
+            "tracks": [
+                {
+                    "videoId": t.get("videoId"),
+                    "title": t.get("title"),
+                    "artists": t.get("artists"),
+                    "duration_seconds": t.get("duration_seconds"),
+                    "trackNumber": t.get("trackNumber") or (i + 1),
+                    "thumbnails": t.get("thumbnails"),
+                }
+                for i, t in enumerate(a.get("tracks") or [])
+                if t.get("videoId") and t.get("isAvailable", True) is not False
+            ],
+        }
+        self.cache[browse_id] = slim
+        time.sleep(self.delay)
+        return slim
+
+    def save_cache(self):
+        with open(self.cache_path, "w", encoding="utf-8") as f:
+            json.dump(self.cache, f, ensure_ascii=False)
+
+    # ---------- run ----------
+    def run(self):
+        L = self.limit
+        yt = self.yt
+
+        lib_songs = fetch_all("Library songs", yt.get_library_songs, limit=L, order="recently_added")
+        for i, t in enumerate(lib_songs):
+            self.add_track(t, rank=i, inLibrary=True)
+
+        liked = fetch_all("Liked songs", yt.get_liked_songs, limit=L)
+        for i, t in enumerate(liked):
+            self.add_track(t, rank=i, liked=True)
+
+        lib_albums = fetch_all("Saved albums", yt.get_library_albums, limit=L, order="recently_added")
+        for i, a in enumerate(lib_albums):
+            bid = a.get("browseId")
+            if not bid:
+                continue
+            self.albums[bid] = {
+                "id": bid,
+                "playlistId": a.get("playlistId"),
+                "title": a.get("title"),
+                "type": a.get("type"),
+                "artists": names(a.get("artists")),
+                "artistIds": ids(a.get("artists")),
+                "year": year_of(a.get("year")),
+                "thumb": best_thumb(a.get("thumbnails")),
+                "rank": i,
+                "saved": True,
+                "tracks": [],
+            }
+
+        # Albums referenced by songs but not saved
+        for s in self.songs.values():
+            bid = s.get("albumId")
+            if bid and bid not in self.albums:
+                self.albums[bid] = {"id": bid, "title": s.get("album"), "artists": [s["artists"][0]],
+                                    "thumb": s.get("thumb"), "rank": s.get("rank"), "saved": False, "tracks": []}
+
+        # Album details: year, playlist id (for "play album") and the full track list
+        targets = []
+        if self.album_mode == "all":
+            targets = list(self.albums)
+        elif self.album_mode == "saved":
+            targets = [k for k, a in self.albums.items() if a["saved"]]
+        if targets:
+            todo = [k for k in targets if k not in self.cache]
+            log(f"• Album details: {len(targets)} albums ({len(todo)} new, {len(targets) - len(todo)} cached)")
+            for n, bid in enumerate(targets, 1):
+                if bid not in self.cache and n % 10 == 0:
+                    log(f"  {n}/{len(targets)}")
+                d = self.album_details(bid)
+                if n % 25 == 0:
+                    self.save_cache()
+                if not d:
+                    continue
+                a = self.albums[bid]
+                for k in ("title", "type", "year", "playlistId", "thumb"):
+                    if d.get(k) and not a.get(k):
+                        a[k] = d[k]
+                if d.get("artists"):
+                    a["artists"], a["artistIds"] = d["artists"], d.get("artistIds", [])
+                track_ids = []
+                for t in d["tracks"]:
+                    s = self.add_track({**t, "album": {"name": a["title"], "id": bid}},
+                                       rank=a.get("rank"), fromAlbum=a["saved"])
+                    if s:
+                        s["track"] = t.get("trackNumber")
+                        if not s.get("albumId"):
+                            s["albumId"], s["album"] = bid, a["title"]
+                        track_ids.append(s["id"])
+                a["tracks"] = track_ids
+            self.save_cache()
+
+        # Years and album art onto songs
+        for s in self.songs.values():
+            a = self.albums.get(s.get("albumId"))
+            if a:
+                if a.get("year"):
+                    s["year"] = a["year"]
+                if not s.get("thumb"):
+                    s["thumb"] = a.get("thumb")
+
+        # Artists
+        for label, fn in (("Library artists", yt.get_library_artists), ("Subscriptions", yt.get_library_subscriptions)):
+            for a in fetch_all(label, fn, limit=L):
+                name = a.get("artist") or a.get("title")
+                if not name:
+                    continue
+                key = name.strip().lower()
+                cur = self.artists.setdefault(key, {"id": a.get("browseId"), "name": name, "thumb": best_thumb(a.get("thumbnails"))})
+                if fn == yt.get_library_subscriptions:
+                    cur["subscribed"] = True
+
+        # Playlists
+        pls = fetch_all("Playlists", yt.get_library_playlists, limit=L)
+        for i, p in enumerate(pls):
+            pid = p.get("playlistId")
+            if not pid or pid in SKIP_PLAYLISTS:
+                continue
+            log(f"  playlist: {p.get('title')}")
+            try:
+                full = yt.get_playlist(pid, limit=L)
+            except TypeError:
+                full = yt.get_playlist(pid, limit=L or 100000)
+            except Exception as e:
+                log(f"  ! {e}")
+                full = {"tracks": []}
+            track_ids = []
+            for t in full.get("tracks") or []:
+                s = self.add_track(t, fromPlaylist=True)
+                if s:
+                    track_ids.append(s["id"])
+            self.playlists.append({"id": pid, "title": p.get("title"), "thumb": best_thumb(p.get("thumbnails")),
+                                   "count": len(track_ids), "tracks": track_ids, "rank": i})
+            time.sleep(self.delay)
+
+        return {
+            "format": "pod-library",
+            "version": 1,
+            "exportedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "songs": list(self.songs.values()),
+            "albums": list(self.albums.values()),
+            "artists": list(self.artists.values()),
+            "playlists": self.playlists,
+        }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Export YouTube Music library for the Pod app")
+    ap.add_argument("--auth", default="browser.json", help="ytmusicapi auth file (default: browser.json)")
+    ap.add_argument("--out", default="library.json", help="output file (default: library.json)")
+    ap.add_argument("--albums", choices=["all", "saved", "none"], default="all",
+                    help="which albums to look up for year/track list/play link (default: all)")
+    ap.add_argument("--limit", type=int, default=None, help="max items per section (for testing)")
+    ap.add_argument("--delay", type=float, default=0.15, help="pause between lookups in seconds")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.auth):
+        sys.exit(f"Auth file '{args.auth}' not found. Run:  ytmusicapi browser   (see README)")
+
+    yt = YTMusic(args.auth)
+    here = os.path.dirname(os.path.abspath(args.out))
+    ex = Exporter(yt, args.limit, args.albums, os.path.join(here, ".album_cache.json"), args.delay)
+    data = ex.run()
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    size = os.path.getsize(args.out) / 1024
+    log(f"\n✓ Wrote {args.out} ({size:,.0f} KB): {len(data['songs'])} songs, {len(data['albums'])} albums, "
+        f"{len(data['artists'])} artists, {len(data['playlists'])} playlists")
+    log("Send it to your phone (Drive, Telegram, cable…) and import it in Pod → Settings.")
+
+
+if __name__ == "__main__":
+    main()

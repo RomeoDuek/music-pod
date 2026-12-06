@@ -1,0 +1,10 @@
+# Personal data — never commit
+browser.json
+oauth.json
+library.json
+.album_cache.json
+export/browser.json
+export/oauth.json
+export/library.json
+export/.album_cache.json
+__pycache__/

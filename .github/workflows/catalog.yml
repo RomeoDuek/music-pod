@@ -1,0 +1,57 @@
+name: Build artist catalog
+
+on:
+  push:
+    branches: [main]
+    paths: ['artists.txt', 'export/export_library.py', '.github/workflows/catalog.yml']
+  schedule:
+    - cron: '23 3 * * 1'   # every Monday: pick up new releases
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Any artists listed?
+        id: check
+        run: |
+          if grep -vE '^\s*(#|$)' artists.txt > /dev/null 2>&1; then echo "has=1" >> "$GITHUB_OUTPUT"; else echo "has=0" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.has == '1'
+        with:
+          python-version: '3.12'
+
+      - name: Restore album cache
+        if: steps.check.outputs.has == '1'
+        uses: actions/cache@v4
+        with:
+          path: .album_cache.json
+          key: album-cache-${{ github.run_id }}
+          restore-keys: album-cache-
+
+      - name: Build catalog.json
+        if: steps.check.outputs.has == '1'
+        run: |
+          pip install --quiet ytmusicapi
+          python export/export_library.py --artists artists.txt --no-library --out catalog.json
+
+      - name: Commit catalog.json
+        if: steps.check.outputs.has == '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog.json
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git commit -m "Update artist catalog"
+          git pull --rebase origin main
+          git push

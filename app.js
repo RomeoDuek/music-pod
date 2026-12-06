@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS = {
 };
 const S = {
   synced: null,                                  // library.json from the export script
+  catalog: null,                                 // catalog.json built on GitHub from artists.txt
   manual: { songs: [], albums: [], playlists: [] }, // added in the app
   overrides: {},                                 // id -> {title, artists, album, year}
   hidden: [],                                    // ids hidden by the user
@@ -53,9 +54,10 @@ const S = {
 let M = null; // derived model
 
 async function loadState() {
-  const [synced, manual, overrides, hidden, settings, plays] = await Promise.all(
-    ['synced', 'manual', 'overrides', 'hidden', 'settings', 'plays'].map(kvGet));
+  const [synced, manual, overrides, hidden, settings, plays, catalog] = await Promise.all(
+    ['synced', 'manual', 'overrides', 'hidden', 'settings', 'plays', 'catalog'].map(kvGet));
   if (synced) S.synced = synced;
+  if (catalog) S.catalog = catalog;
   if (manual) S.manual = { songs: [], albums: [], playlists: [], ...manual };
   if (overrides) S.overrides = overrides;
   if (hidden) S.hidden = hidden;
@@ -64,6 +66,7 @@ async function loadState() {
 }
 const save = {
   synced: () => kvSet('synced', S.synced),
+  catalog: () => kvSet('catalog', S.catalog),
   manual: () => kvSet('manual', S.manual),
   overrides: () => kvSet('overrides', S.overrides),
   hidden: () => kvSet('hidden', S.hidden),
@@ -111,7 +114,14 @@ function toast(msg, ms = 2600) {
    Model
    ========================================================= */
 function buildModel() {
-  const lib = S.synced || { songs: [], albums: [], artists: [], playlists: [] };
+  const EMPTY = { songs: [], albums: [], artists: [], playlists: [] };
+  const a = S.synced || EMPTY, c = S.catalog || EMPTY;
+  const lib = {
+    songs: [...(c.songs || []), ...(a.songs || [])],
+    albums: [...(c.albums || []), ...(a.albums || [])],
+    artists: [...(c.artists || []), ...(a.artists || [])],
+    playlists: [...(a.playlists || [])]
+  };
   const hidden = new Set(S.hidden);
   const songs = new Map(), albums = new Map();
 
@@ -1153,6 +1163,32 @@ function settingsScreen() {
 }
 
 /* =========================================================
+   Artist catalog (built by GitHub Actions from artists.txt)
+   ========================================================= */
+const CATALOG_URLS = [
+  'https://raw.githubusercontent.com/RomeoDuek/music-pod/main/catalog.json',
+  'catalog.json'
+];
+async function syncCatalog(manual) {
+  for (const u of CATALOG_URLS) {
+    try {
+      const r = await fetch(u + '?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j.format !== 'pod-library') continue;
+      if (S.catalog && S.catalog.exportedAt === j.exportedAt) { if (manual) toast('Artists are up to date'); return; }
+      const before = S.catalog ? (S.catalog.artists || []).length : 0;
+      S.catalog = j; await save.catalog();
+      buildModel(); refreshAll();
+      const n = (j.artists || []).length;
+      toast(manual || !before ? `Artist catalog loaded: ${n} artists, ${(j.albums || []).length} albums` : `Artist catalog updated (${n} artists)`, 3500);
+      return;
+    } catch (e) { /* offline or not built yet: try next */ }
+  }
+  if (manual) toast('Couldn’t reach the artist catalog (offline?)');
+}
+
+/* =========================================================
    Boot
    ========================================================= */
 function applyTheme() {
@@ -1165,6 +1201,7 @@ function applyTheme() {
   buildModel();
   history.replaceState({ depth: 1 }, '');
   push(homeScreen(), { animate: false });
+  syncCatalog();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 })();

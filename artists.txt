@@ -1,0 +1,2 @@
+# One artist per line, exactly as YT Music shows the name.
+# Lines starting with # are ignored.

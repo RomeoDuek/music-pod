@@ -23,38 +23,56 @@ You can also add songs and albums by hand inside the app (needs a free YouTube A
 2. Open the ⋮ menu and choose **Add to Home screen → Install**.
 3. Open **Pod** from the home screen.
 
-## 2. Export your library on your PC (one-time setup)
+## 2. Fill your library on your PC
 
-You need Python 3.10 or newer.
+You need Python 3.10 or newer. Open **PowerShell** (not the Python prompt — if you see `>>>`, type `exit()` first):
 
-```bash
+```powershell
+mkdir $HOME\pod-export; cd $HOME\pod-export
 pip install ytmusicapi
+curl.exe -O https://raw.githubusercontent.com/RomeoDuek/music-pod/main/export/export_library.py
+curl.exe -O https://raw.githubusercontent.com/RomeoDuek/music-pod/main/export/make_auth.py
 ```
 
-### Create `browser.json` (your login for the script)
+There are two sources. Use either one, or both.
 
-1. In Chrome on your PC, open https://music.youtube.com and make sure you're signed in.
-2. Press **F12** and open the **Network** tab.
-3. Click **Library** in YT Music. In the Network filter box, type `browse`.
-4. Click a `browse?...` request whose method is **POST**.
-5. In **Headers → Request Headers**, turn off "Raw" if it's on, then select everything from `accept: */*` down to the end and copy it. (Firefox: right-click the request → Copy → Copy Request Headers.)
-6. In a terminal, in the `export` folder, run:
-   ```bash
-   ytmusicapi browser
-   ```
-   Paste the headers, then press **Enter**, then **Ctrl+Z, Enter** on Windows (**Ctrl+D** on Mac/Linux). This creates `browser.json`.
+### Option A — a list of artists you like (no login needed)
 
-> ⚠️ `browser.json` holds your Google session. Keep it on your PC and never commit or share it. It's already in `.gitignore`. It stays valid for about 2 years unless you sign out of that browser.
+Create `artists.txt` in the same folder, one artist per line, in Hebrew or English:
 
-### Run the export
+```
+Arik Einstein
+שלמה ארצי
+Radiohead
+# lines starting with # are ignored
+```
 
-```bash
-cd export
+Then run:
+
+```powershell
 python export_library.py
 ```
 
-- The first run looks up every album to get its year, track list and play link, so it can take several minutes for a big library. Later runs reuse `.album_cache.json` and only look up new albums.
-- Faster options: `--albums saved` (only albums you saved) or `--albums none` (skip album lookups; fewer years, and albums open as a page instead of playing right away).
+You get every album by each listed artist, with years, track lists and covers. Add `--singles` to include singles and EPs too. Check the output: if a name matched the wrong artist, the script prints `(matched '…' — check it's the right one)`. Write the name exactly as YT Music shows it.
+
+### Option B — your actual YT Music library (likes, saved albums, playlists)
+
+This needs your login, once:
+
+1. In Chrome, open https://music.youtube.com while signed in and press **F12** → **Network**.
+2. Type `browse` in the filter box and click **Library** in YT Music.
+3. Right-click the `browse?prettyPrint=false` request → **Copy** → **Copy as cURL (bash)**.
+4. Run `python make_auth.py`. It reads the clipboard and creates `browser.json`.
+5. Run `python export_library.py`.
+
+> ⚠️ `browser.json` holds your Google session. Keep it on your PC and never share it or screenshots of those headers. It's already in `.gitignore`.
+
+With both `browser.json` and `artists.txt` present, one run exports both. Use `--no-library` to export only the artist list.
+
+### Speed options
+
+- The first run looks up every album, so it can take a few minutes. Later runs reuse `.album_cache.json`.
+- `--albums saved` or `--albums none` make it faster, but you get fewer years and fewer play-album links.
 - Quick test: `python export_library.py --limit 30`
 
 This creates **`library.json`**.
@@ -92,6 +110,7 @@ Then use **Add Music**:
 | Long-press anything | Play, go to album or artist, edit info, hide or remove |
 | Filter box, sort menu, chips | On every list |
 | A–Z strip on the right | Jump through long lists |
+| ⤮ Shuffle on an artist | Opens YT Music's own shuffle of that artist (artists from artists.txt) |
 | Shuffle Songs | Opens a random liked song inside your **Likes** list. Tap shuffle in YT Music to shuffle all your likes |
 | Settings → Theme | Silver or Black |
 | Settings → After a song from Songs | Continue with YT Music radio, or the rest of that song's album |

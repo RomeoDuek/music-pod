@@ -4,13 +4,18 @@ Export your YouTube Music library to library.json for the Pod app.
 
 Setup (once):
     pip install ytmusicapi
-    ytmusicapi browser          # paste request headers, creates browser.json (see README)
+    python make_auth.py         # optional: your login, creates browser.json (see README)
+
+Artists you like: put one name per line in artists.txt next to this script.
+That part needs no login — with only artists.txt you get all their albums.
 
 Run:
     python export_library.py                     # full export -> library.json
     python export_library.py --albums saved      # only fetch details for albums you saved (faster)
     python export_library.py --albums none       # skip album lookups entirely (fastest, fewer years)
     python export_library.py --limit 50          # quick test run
+    python export_library.py --singles           # also add singles & EPs of artists.txt artists
+    python export_library.py --no-library        # only artists.txt, even if browser.json exists
 
 Album details are cached in .album_cache.json, so later runs only look up new albums.
 """
@@ -151,20 +156,76 @@ class Exporter:
         with open(self.cache_path, "w", encoding="utf-8") as f:
             json.dump(self.cache, f, ensure_ascii=False)
 
+    # ---------- artists by name (works without logging in) ----------
+    def add_artists_by_name(self, artist_names, singles, start_rank=0):
+        yt = self.yt
+        rank = start_rank
+        log(f"• Artists from your list: {len(artist_names)}")
+        for name in artist_names:
+            try:
+                hits = yt.search(name, filter="artists", limit=5)
+            except Exception as e:
+                log(f"  ! search '{name}': {e}")
+                continue
+            hits = [h for h in hits if h.get("browseId")]
+            if not hits:
+                log(f"  ? '{name}': not found on YouTube Music")
+                continue
+            exact = [h for h in hits if (h.get("artist") or "").strip().lower() == name.strip().lower()]
+            hit = (exact or hits)[0]
+            try:
+                art = yt.get_artist(hit["browseId"])
+            except Exception as e:
+                log(f"  ! '{name}': {e}")
+                continue
+            real = art.get("name") or hit.get("artist") or name
+            note = "" if real.strip().lower() == name.strip().lower() else f"  (matched '{real}' — check it's the right one)"
+            self.artists[real.strip().lower()] = {
+                "id": hit["browseId"], "name": real, "thumb": best_thumb(art.get("thumbnails")),
+                "subscribed": True, "shuffleId": art.get("shuffleId"), "radioId": art.get("radioId"),
+            }
+            releases = []
+            for kind in (("albums", "singles") if singles else ("albums",)):
+                sec = art.get(kind) or {}
+                items = sec.get("results") or []
+                if sec.get("params") and sec.get("browseId"):
+                    try:
+                        items = yt.get_artist_albums(sec["browseId"], sec["params"], limit=None) or items
+                    except Exception as e:
+                        log(f"  ! full {kind} list for {real}: {e} (using the short list)")
+                releases += items
+                time.sleep(self.delay)
+            added = 0
+            for r in releases:
+                bid = r.get("browseId")
+                if not bid or bid in self.albums:
+                    continue
+                self.albums[bid] = {
+                    "id": bid, "playlistId": r.get("audioPlaylistId") or r.get("playlistId"),
+                    "title": r.get("title"), "type": r.get("type"),
+                    "artists": [real], "artistIds": [hit["browseId"]],
+                    "year": year_of(r.get("year")), "thumb": best_thumb(r.get("thumbnails")),
+                    "rank": rank, "saved": True, "tracks": [], "listedArtist": True,
+                }
+                rank += 1
+                added += 1
+            log(f"  {real}: {added} releases{note}")
+            time.sleep(self.delay)
+
     # ---------- run ----------
-    def run(self):
+    def run(self, library=True, artist_names=(), singles=False):
         L = self.limit
         yt = self.yt
 
-        lib_songs = fetch_all("Library songs", yt.get_library_songs, limit=L, order="recently_added")
+        lib_songs = fetch_all("Library songs", yt.get_library_songs, limit=L, order="recently_added") if library else []
         for i, t in enumerate(lib_songs):
             self.add_track(t, rank=i, inLibrary=True)
 
-        liked = fetch_all("Liked songs", yt.get_liked_songs, limit=L)
+        liked = fetch_all("Liked songs", yt.get_liked_songs, limit=L) if library else []
         for i, t in enumerate(liked):
             self.add_track(t, rank=i, liked=True)
 
-        lib_albums = fetch_all("Saved albums", yt.get_library_albums, limit=L, order="recently_added")
+        lib_albums = fetch_all("Saved albums", yt.get_library_albums, limit=L, order="recently_added") if library else []
         for i, a in enumerate(lib_albums):
             bid = a.get("browseId")
             if not bid:
@@ -182,6 +243,10 @@ class Exporter:
                 "saved": True,
                 "tracks": [],
             }
+
+        # Artists you listed by name: all their albums (and optionally singles/EPs)
+        if artist_names:
+            self.add_artists_by_name(artist_names, singles, start_rank=len(self.albums))
 
         # Albums referenced by songs but not saved
         for s in self.songs.values():
@@ -211,7 +276,7 @@ class Exporter:
                 for k in ("title", "type", "year", "playlistId", "thumb"):
                     if d.get(k) and not a.get(k):
                         a[k] = d[k]
-                if d.get("artists"):
+                if d.get("artists") and not a.get("listedArtist"):
                     a["artists"], a["artistIds"] = d["artists"], d.get("artistIds", [])
                 track_ids = []
                 for t in d["tracks"]:
@@ -235,7 +300,7 @@ class Exporter:
                     s["thumb"] = a.get("thumb")
 
         # Artists
-        for label, fn in (("Library artists", yt.get_library_artists), ("Subscriptions", yt.get_library_subscriptions)):
+        for label, fn in ((("Library artists", yt.get_library_artists), ("Subscriptions", yt.get_library_subscriptions)) if library else ()):
             for a in fetch_all(label, fn, limit=L):
                 name = a.get("artist") or a.get("title")
                 if not name:
@@ -246,7 +311,7 @@ class Exporter:
                     cur["subscribed"] = True
 
         # Playlists
-        pls = fetch_all("Playlists", yt.get_library_playlists, limit=L)
+        pls = fetch_all("Playlists", yt.get_library_playlists, limit=L) if library else []
         for i, p in enumerate(pls):
             pid = p.get("playlistId")
             if not pid or pid in SKIP_PLAYLISTS:
@@ -287,15 +352,36 @@ def main():
                     help="which albums to look up for year/track list/play link (default: all)")
     ap.add_argument("--limit", type=int, default=None, help="max items per section (for testing)")
     ap.add_argument("--delay", type=float, default=0.15, help="pause between lookups in seconds")
+    ap.add_argument("--artists", default=None,
+                    help="text file with one artist name per line (default: artists.txt if it exists)")
+    ap.add_argument("--singles", action="store_true", help="also add singles & EPs of listed artists")
+    ap.add_argument("--no-library", action="store_true", help="skip your YT Music library, only use artists.txt")
     args = ap.parse_args()
 
-    if not os.path.exists(args.auth):
-        sys.exit(f"Auth file '{args.auth}' not found. Run:  ytmusicapi browser   (see README)")
+    artists_file = args.artists or ("artists.txt" if os.path.exists("artists.txt") else None)
+    artist_names = []
+    if artists_file:
+        if not os.path.exists(artists_file):
+            sys.exit(f"Artist list '{artists_file}' not found.")
+        with open(artists_file, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if line and line.lower() not in {n.lower() for n in artist_names}:
+                    artist_names.append(line)
 
-    yt = YTMusic(args.auth)
+    use_library = not args.no_library and os.path.exists(args.auth)
+    if not use_library and not artist_names:
+        sys.exit(f"Nothing to export: no '{args.auth}' (your login) and no artists.txt.\n"
+                 "Either create artists.txt with one artist per line, or set up browser.json (see README).")
+    if use_library:
+        yt = YTMusic(args.auth)
+    else:
+        log("• No login file — exporting only the artists from your list (no library, likes or playlists).")
+        yt = YTMusic()
+
     here = os.path.dirname(os.path.abspath(args.out))
     ex = Exporter(yt, args.limit, args.albums, os.path.join(here, ".album_cache.json"), args.delay)
-    data = ex.run()
+    data = ex.run(library=use_library, artist_names=artist_names, singles=args.singles)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
     size = os.path.getsize(args.out) / 1024

@@ -185,7 +185,7 @@ function buildModel() {
     let a = artists.get(k);
     if (!a) {
       const info = artistInfo.get(k) || {};
-      a = { key: k, name: name || 'Unknown Artist', id: info.id, thumb: info.thumb, subscribed: !!info.subscribed, albums: [], songs: [] };
+      a = { key: k, name: name || 'Unknown Artist', id: info.id, thumb: info.thumb, subscribed: !!info.subscribed, shuffleId: info.shuffleId, albums: [], songs: [] };
       artists.set(k, a);
     }
     return a;
@@ -727,7 +727,8 @@ function artistScreen(a) {
         el('div', {}, el('div', { class: 't', dir: 'auto' }, a.name),
           el('div', { class: 'sub' }, [plural(a.albums.length, 'album'), plural(a.songs.length, 'song')].join(' · ')),
           el('div', { class: 'btns' },
-            a.songs.length ? el('button', { class: 'pbtn', onclick: () => { const x = a.songs[Math.floor(Math.random() * a.songs.length)]; toast('Random song by ' + a.name); playSong(x); } }, 'Random song') : null,
+            a.shuffleId ? el('button', { class: 'pbtn', onclick: () => openInYTM({ list: a.shuffleId }, null) }, '⤮ Shuffle') : null,
+            !a.shuffleId && a.songs.length ? el('button', { class: 'pbtn', onclick: () => { const x = a.songs[Math.floor(Math.random() * a.songs.length)]; toast('Random song by ' + a.name); playSong(x); } }, 'Random song') : null,
             a.id ? el('button', { class: 'pbtn alt', onclick: () => openInYTM({ browse: a.id }) }, 'Open in YT Music') : null))));
       if (a.songs.length) s.append(row({ title: 'All Songs', chev: true, val: a.songs.length, onTap: () => push(songListScreen(a.name, () => a.songs, 'artistSongs')) }));
       const albums = [...a.albums].sort((x, y) => (y.year || 0) - (x.year || 0));

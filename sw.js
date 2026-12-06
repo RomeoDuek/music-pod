@@ -1,5 +1,5 @@
 // Pod service worker: app shell offline + cached cover art.
-const SHELL_CACHE = 'pod-shell-v5';
+const SHELL_CACHE = 'pod-shell-v6';
 const IMG_CACHE = 'pod-img-v1';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 const IMG_LIMIT = 4000;

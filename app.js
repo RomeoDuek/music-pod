@@ -36,7 +36,7 @@ async function kvSet(k, v) {
    State
    ========================================================= */
 const DEFAULT_SETTINGS = {
-  theme: 'silver',        // silver | black
+  theme: 'silver',        // silver | black | pink | sky | mint | aurora
   openMode: 'auto',       // auto | app | web
   continueMode: 'radio',  // radio | album  (what plays after a song picked from Songs/Artists)
   apiKey: '',
@@ -1329,7 +1329,7 @@ function settingsScreen() {
         el('div', { class: 'note' }, 'When hidden, live albums, greatest-hits collections and extra editions (deluxe, remastered) of albums you already have are tucked away, and each song shows once. Find them under Albums → Live & compilations, or at the bottom of each artist page.'),
 
         el('div', { class: 'section' }, 'Look'),
-        row({ title: 'Theme', val: THEME[S.settings.theme], onTap: () => cycle('theme', ['silver', 'black'], THEME) }),
+        row({ title: 'Theme', val: (THEMES.find(t => t.id === S.settings.theme) || THEMES[0]).label, chev: true, onTap: themePicker }),
 
         row({ title: 'GitHub key (for adding artists)', val: S.settings.ghToken ? '••••' + S.settings.ghToken.slice(-4) : 'Not set', chev: true,
           onTap: () => S.settings.ghToken ? askToken() : tokenHelp() }),
@@ -1452,9 +1452,29 @@ function watchPending() {
 /* =========================================================
    Boot
    ========================================================= */
+const THEMES = [
+  { id: 'silver', label: 'Silver', bar: '#d9d9d9', sw: 'linear-gradient(#fbfbfb,#c6c8cc)' },
+  { id: 'black', label: 'Black', bar: '#17181a', sw: 'linear-gradient(#3a3c40,#17181a)' },
+  { id: 'pink', label: 'Pink', bar: '#f7b9d2', sw: 'linear-gradient(#ffe4ef,#f7b9d2)' },
+  { id: 'sky', label: 'Sky blue', bar: '#a9d8f5', sw: 'linear-gradient(#e6f5ff,#a9d8f5)' },
+  { id: 'mint', label: 'Mint green', bar: '#a8e6bd', sw: 'linear-gradient(#e7fbee,#a8e6bd)' },
+  { id: 'aurora', label: 'Aurora ✨', bar: '#0e0c1c', sw: 'conic-gradient(#8a5cff,#00e0ff,#3cffaa,#ff4fd8,#8a5cff)' }
+];
 function applyTheme() {
-  document.documentElement.dataset.theme = S.settings.theme;
-  $('meta[name=theme-color]').setAttribute('content', S.settings.theme === 'black' ? '#17181a' : '#d9d9d9');
+  const t = THEMES.find(x => x.id === S.settings.theme) || THEMES[0];
+  document.documentElement.dataset.theme = t.id;
+  $('meta[name=theme-color]').setAttribute('content', t.bar);
+}
+function themePicker() {
+  const sh = $('#sheet');
+  const close = () => { sh.hidden = true; sh.innerHTML = ''; };
+  const panel = el('div', { class: 'panel' }, el('h3', {}, 'Theme'),
+    ...THEMES.map(t => row({ title: t.label, val: t.id === S.settings.theme ? '✓' : null,
+      right: el('span', { class: 'swatch', style: 'background:' + t.sw }),
+      onTap: () => { S.settings.theme = t.id; save.settings(); applyTheme(); close(); refreshAll(); } })),
+    row({ title: 'Cancel', onTap: close }));
+  sh.innerHTML = ''; sh.append(panel); sh.hidden = false;
+  sh.onclick = e => { if (e.target === sh) close(); };
 }
 (async function boot() {
   try { await loadState(); } catch (e) { console.error(e); toast('Storage unavailable — data won’t be saved'); }

@@ -178,8 +178,9 @@ class Exporter:
             except Exception as e:
                 log(f"  ! '{name}': {e}")
                 continue
-            real = art.get("name") or hit.get("artist") or name
-            note = "" if real.strip().lower() == name.strip().lower() else f"  (matched '{real}' — check it's the right one)"
+            yt_name = art.get("name") or hit.get("artist") or name
+            note = "" if yt_name.strip().lower() == name.strip().lower() else f"  (matched '{yt_name}' — check it's the right one)"
+            real = name.strip()  # show the name the way you wrote it
             self.artists[real.strip().lower()] = {
                 "id": hit["browseId"], "name": real, "thumb": best_thumb(art.get("thumbnails")),
                 "subscribed": True, "shuffleId": art.get("shuffleId"), "radioId": art.get("radioId"),

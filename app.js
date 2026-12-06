@@ -204,7 +204,11 @@ function buildModel() {
     if (!a.trackIds.some(id => songs.get(id).lib) && a.saved === false) continue;
     getArtist((a.artists || [])[0]).albums.push(a);
   }
-  for (const s of songs.values()) if (s.lib) getArtist((s.artists || [])[0]).songs.push(s);
+  for (const s of songs.values()) if (s.lib) {
+    // Tracks of albums pulled in for a listed artist belong to that artist, whatever the track credits say
+    const al = s.albumId && albums.get(s.albumId);
+    getArtist(al && al.listedArtist ? (al.artists || [])[0] : (s.artists || [])[0]).songs.push(s);
+  }
   for (const info of artistInfo.values()) if (info.subscribed) getArtist(info.name);
   for (const a of artists.values()) if (!a.thumb) a.thumb = (a.albums[0] || {}).thumb || (a.songs[0] || {}).thumb;
 

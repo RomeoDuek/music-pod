@@ -41,6 +41,7 @@ const DEFAULT_SETTINGS = {
   continueMode: 'radio',  // radio | album  (what plays after a song picked from Songs/Artists)
   apiKey: '',
   ghToken: '',
+  googleClientId: '',
   showVariants: false,
   sorts: {}
 };
@@ -52,7 +53,8 @@ const S = {
   hidden: [],                                    // ids hidden by the user
   settings: { ...DEFAULT_SETTINGS },
   plays: [],                                     // recently played
-  pending: []                                    // artist add/remove requests waiting for the catalog
+  pending: [],                                   // artist add/remove requests waiting for the catalog
+  myPlaylists: []                                // playlists built in Pod
 };
 let M = null; // derived model
 
@@ -60,6 +62,7 @@ async function loadState() {
   const [synced, manual, overrides, hidden, settings, plays, catalog, pending] = await Promise.all(
     ['synced', 'manual', 'overrides', 'hidden', 'settings', 'plays', 'catalog', 'pending'].map(kvGet));
   if (pending) S.pending = pending;
+  const mp = await kvGet('myPlaylists'); if (mp) S.myPlaylists = mp;
   if (synced) S.synced = synced;
   if (catalog) S.catalog = catalog;
   if (manual) S.manual = { songs: [], albums: [], playlists: [], ...manual };
@@ -308,6 +311,11 @@ function buildModel() {
   const playlists = [...(lib.playlists || []), ...(S.manual.playlists || []).map(p => ({ ...p, manual: true }))]
     .filter(p => !hidden.has(p.id))
     .map(p => ({ ...p, ...(S.overrides[p.id] || {}), trackIds: (p.tracks || []).filter(id => songs.has(id)) }));
+  for (const p of S.myPlaylists) {
+    const trackIds = p.tracks.filter(id => songs.has(id));
+    playlists.unshift({ id: p.id, title: p.title, mine: true, addedAt: p.addedAt, trackIds,
+      thumb: (trackIds.map(id => songs.get(id).thumb).find(Boolean)) });
+  }
 
   // Albums: saved albums + albums that hold at least one library song
   const albumAll = [...albums.values()].filter(a => a.saved !== false || a.manual || a.trackIds.some(id => songs.get(id).lib));
@@ -623,6 +631,7 @@ function songActions(s, ctx, extra = []) {
     { label: '▶  Play', run: () => playSong(s, ctx) },
     al && !(ctx && ctx.type === 'album') && { label: 'Go to album', run: () => push(albumScreen(al)) },
     { label: 'Go to artist', run: () => { const a = M.artists.get(norm((s.artists || [])[0]) || 'unknown artist'); if (a) push(artistScreen(a)); } },
+    { label: '＋  Add to playlist…', run: () => pickPlaylist([s.id]) },
     { label: 'Edit info', run: () => editItem(s, 'song') },
     s.manual ? { label: 'Remove from library', run: () => removeManual('songs', s.id) }
              : { label: 'Hide from library', run: () => hideItem(s.id) }
@@ -632,6 +641,7 @@ function albumActions(a, extra = []) {
   sheet(a.title, [
     ...extra,
     { label: '▶  Play album', run: () => playAlbum(a) },
+    { label: '＋  Add album to playlist…', run: () => pickPlaylist(a.trackIds) },
     { label: 'Go to artist', run: () => { const ar = M.artists.get(norm((a.artists || [])[0]) || 'unknown artist'); if (ar) push(artistScreen(ar)); } },
     !a.pseudo && { label: 'Edit info', run: () => editItem(a, 'album') },
     a.manual && !a.pseudo ? { label: 'Remove from library', run: () => removeManual('albums', a.id) }
@@ -693,7 +703,11 @@ const artistRow = a => row({
   sub: [a.albumsVisible.length && plural(a.albumsVisible.length, 'album'), a.songs.length && plural(a.songs.length, 'song')].filter(Boolean).join(', ') || (a.subscribed ? 'Subscribed' : ''),
   onTap: () => push(artistScreen(a))
 });
-const playlistRow = p => row({
+const playlistRow = p => p.mine ? row({
+  title: p.title, art: p.thumb, chev: true,
+  sub: plural(p.trackIds.length, 'song') + ' · ' + (!myPl(p.id).ytId ? 'not synced' : plDirty(myPl(p.id)) ? 'changes not synced' : 'on YT Music'),
+  onTap: () => push(myPlaylistScreen(p.id)), onLong: () => myPlaylistActions(myPl(p.id))
+}) : row({
   title: p.title, art: p.thumb, chev: true,
   sub: plural(p.trackIds.length || p.count || 0, 'song') + (p.manual ? ' · added by you' : ''),
   onTap: () => push(playlistScreen(p)), onLong: () => playlistActions(p)
@@ -957,6 +971,8 @@ function playlistsScreen() {
     build(node) {
       listView(node, {
         key: 'playlists', items: () => M.playlists,
+        header: () => row({ title: '＋  New playlist', onTap: () => newPlaylist() }),
+        chips: [{ id: 'all', label: 'All', test: () => true }, { id: 'mine', label: 'Made in Pod', test: p => p.mine }],
         sorts: [{ id: 'name', label: 'Name A–Z', cmp: byName(p => p.title), letter: p => p.title },
                 { id: 'size', label: 'Biggest', cmp: (a, b) => (b.trackIds.length || b.count || 0) - (a.trackIds.length || a.count || 0) },
                 { id: 'lib', label: 'Library order', cmp: (a, b) => recentKey(a) - recentKey(b) }],
@@ -1028,7 +1044,7 @@ function playsScreen() {
         if (p.type === 'song') { const x = M.songs.get(p.id); return x && row({ title: x.title, art: x.thumb, sub: joinArtists(x.artists) + (x.album ? ' — ' + x.album : ''),
           onTap: () => playSong(x), onLong: () => songActions(x, null, [forget(p)]) }); }
         if (p.type === 'album') { const a = M.albums.get(p.id); return a && row({ title: a.title, art: a.thumb, sub: 'Album · ' + joinArtists(a.artists), onTap: () => playAlbum(a), onLong: () => albumActions(a, [forget(p)]) }); }
-        if (p.type === 'playlist') { const pl = M.playlists.find(x => x.id === p.id); return pl && row({ title: pl.title, art: pl.thumb, sub: 'Playlist', onTap: () => playPlaylist(pl), onLong: () => sheet(pl.title, [forget(p)]) }); }
+        if (p.type === 'playlist') { const pl = M.playlists.find(x => x.id === p.id); return pl && row({ title: pl.title, art: pl.thumb, sub: 'Playlist', onTap: () => pl.mine ? playMyPlaylist(myPl(pl.id)) : playPlaylist(pl), onLong: () => sheet(pl.title, [forget(p)]) }); }
       }).filter(Boolean);
       if (rows.length) {
         s.append(...rows);
@@ -1282,6 +1298,7 @@ async function importFile() {
   } else if (j.format === 'pod-backup') {
     S.manual = { songs: [], albums: [], playlists: [], ...j.manual };
     S.overrides = j.overrides || {}; S.hidden = j.hidden || [];
+    if (j.myPlaylists) { S.myPlaylists = j.myPlaylists; await kvSet('myPlaylists', S.myPlaylists); }
     if (j.settings) S.settings = { ...S.settings, ...j.settings, apiKey: S.settings.apiKey || j.settings.apiKey || '' };
     await Promise.all([save.manual(), save.overrides(), save.hidden(), save.settings()]);
     applyTheme(); buildModel(); refreshAll(); toast('Backup restored');
@@ -1315,7 +1332,7 @@ function settingsScreen() {
           ? `Synced ${lib.exportedAt ? new Date(lib.exportedAt).toLocaleString() : ''}. ${M.libSongs.length.toLocaleString()} songs · ${M.albumList.length} albums · ${M.artists.size} artists · ${M.playlists.length} playlists. Re-importing replaces the synced part only; things you added, edited or hid here are kept.`
           : 'No synced library yet. Run export_library.py on your computer, send library.json to your phone, then import it here.'),
         row({ title: 'Back up my additions & edits', chev: true, onTap: () => download('pod-backup.json',
-          { format: 'pod-backup', version: 1, at: new Date().toISOString(), manual: S.manual, overrides: S.overrides, hidden: S.hidden, settings: { ...S.settings, apiKey: '' } }) }),
+          { format: 'pod-backup', version: 1, at: new Date().toISOString(), manual: S.manual, myPlaylists: S.myPlaylists, overrides: S.overrides, hidden: S.hidden, settings: { ...S.settings, apiKey: '' } }) }),
         S.hidden.length ? row({ title: 'Unhide everything', val: S.hidden.length, onTap: () => { S.hidden = []; save.hidden(); buildModel(); refreshAll(); toast('All items visible again'); } }) : null,
 
         el('div', { class: 'section' }, 'Playback'),
@@ -1323,6 +1340,10 @@ function settingsScreen() {
         row({ title: 'After a song from Songs', val: CONT[S.settings.continueMode], onTap: () => cycle('continueMode', ['radio', 'album'], CONT) }),
         el('div', { class: 'note' }, 'Auto opens the YT Music app on Android and the website elsewhere. Songs picked inside an album or playlist always continue with that album or playlist.'),
 
+        el('div', { class: 'section' }, 'YouTube Music sync'),
+        row({ title: 'Google Client ID', val: S.settings.googleClientId ? '…' + S.settings.googleClientId.split('.')[0].slice(-6) : 'Not set', chev: true, onTap: googleSetupHelp }),
+        gToken ? row({ title: 'Sign out of Google', onTap: () => { gToken = null; try { sessionStorage.removeItem('podGoogle'); } catch {} refreshAll(); toast('Signed out'); } }) : null,
+        el('div', { class: 'note' }, 'Used to put playlists you build in Pod onto your YT Music account. Google asks you to sign in about once an hour while syncing.'),
         el('div', { class: 'section' }, 'Albums'),
         row({ title: 'Live albums & compilations', val: S.settings.showVariants ? 'Shown' : 'Hidden', onTap: () => {
           S.settings.showVariants = !S.settings.showVariants; save.settings(); buildModel(); refreshAll(); } }),
@@ -1450,6 +1471,210 @@ function watchPending() {
 }
 
 /* =========================================================
+   My playlists (built in Pod, synced to YouTube Music)
+   A YouTube playlist on your account shows up in YT Music → Library → Playlists.
+   ========================================================= */
+const YT_SCOPE = 'https://www.googleapis.com/auth/youtube';
+const myPl = id => S.myPlaylists.find(p => p.id === id);
+const savePls = () => kvSet('myPlaylists', S.myPlaylists);
+const plDirty = p => !p.ytId || p.ytTitle !== p.title ||
+  p.tracks.some(v => !(p.ytItems || {})[v]) || Object.keys(p.ytItems || {}).some(v => !p.tracks.includes(v));
+
+function newPlaylist(then) {
+  formSheet('New playlist', [{ key: 't', label: 'Name' }], async v => {
+    if (!v.t) return;
+    const p = { id: 'my_' + Date.now(), title: v.t, tracks: [], addedAt: Date.now(), ytItems: {} };
+    S.myPlaylists.push(p); await savePls(); buildModel(); refreshAll();
+    if (then) then(p); else toast('Created ' + p.title);
+  });
+}
+async function addToPlaylist(p, ids) {
+  const before = p.tracks.length;
+  for (const id of ids) if (!p.tracks.includes(id)) p.tracks.push(id);
+  await savePls(); buildModel(); refreshAll();
+  const n = p.tracks.length - before;
+  toast(n ? `Added ${plural(n, 'song')} to ${p.title}` : 'Already in ' + p.title);
+}
+function pickPlaylist(ids) {
+  sheet(ids.length > 1 ? `Add ${ids.length} songs to…` : 'Add to playlist…', [
+    ...S.myPlaylists.map(p => ({ label: p.title + '  (' + p.tracks.length + ')', run: () => addToPlaylist(p, ids) })),
+    { label: '＋  New playlist…', run: () => newPlaylist(p => addToPlaylist(p, ids)) }
+  ]);
+}
+function myPlaylistActions(p) {
+  sheet(p.title, [
+    { label: '▶  Play', run: () => playMyPlaylist(p) },
+    { label: '⟳  Sync to YT Music', run: () => syncPlaylist(p) },
+    { label: 'Rename', run: () => formSheet('Rename playlist', [{ key: 't', label: 'Name', value: p.title }], async v => {
+      if (v.t) { p.title = v.t; await savePls(); buildModel(); refreshAll(); } }) },
+    { label: '✕  Delete', run: () => sheet('Delete “' + p.title + '”?', [
+      { label: 'Delete here only', run: () => deleteMyPlaylist(p, false) },
+      p.ytId && { label: 'Delete here and on YT Music', run: () => deleteMyPlaylist(p, true) }
+    ]) }
+  ]);
+}
+async function deleteMyPlaylist(p, alsoYT) {
+  if (alsoYT && p.ytId) {
+    try { await ytCall('DELETE', 'playlists', { id: p.ytId }); }
+    catch (e) { if (e.needsLogin) return googleLogin({ action: 'delete', id: p.id }); toast('YT Music: ' + e.message, 5000); return; }
+  }
+  S.myPlaylists = S.myPlaylists.filter(x => x !== p); await savePls();
+  goBackFrom('my:' + p.id); buildModel(); refreshAll(); toast('Deleted');
+}
+function goBackFrom(key) { if (stack.length > 1 && stack[stack.length - 1].key === key) history.back(); }
+function playMyPlaylist(p) {
+  if (p.ytId) return openInYTM({ list: p.ytId }, { type: 'playlist', id: p.id });
+  if (!p.tracks.length) return toast('The playlist is empty');
+  toast('Not on YT Music yet — sync it to play it there. Opening in YouTube for now.', 4500);
+  const https = 'https://www.youtube.com/watch_videos?video_ids=' + p.tracks.slice(0, 50).join(',');
+  if (S.settings.openMode === 'app' || (S.settings.openMode === 'auto' && isAndroid))
+    location.href = 'intent://' + https.replace(/^https:\/\//, '') + '#Intent;scheme=https;package=' + YT_PKG + ';S.browser_fallback_url=' + encodeURIComponent(https) + ';end';
+  else window.open(https, '_blank', 'noopener');
+}
+
+/* ---------- Google sign-in (redirect flow: works inside the installed app) ---------- */
+let gToken = null;
+try { const t = JSON.parse(sessionStorage.getItem('podGoogle') || 'null'); if (t && t.exp > Date.now() + 60e3) gToken = t; } catch {}
+function googleLogin(resume) {
+  if (!S.settings.googleClientId) return googleSetupHelp();
+  try { localStorage.setItem('podResume', JSON.stringify(resume || null)); } catch {}
+  const back = location.origin + location.pathname;
+  const u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  u.search = new URLSearchParams({ client_id: S.settings.googleClientId, redirect_uri: back, response_type: 'token',
+    scope: YT_SCOPE, include_granted_scopes: 'true', prompt: 'select_account' }).toString();
+  location.href = u.toString();
+}
+function handleGoogleReturn() {
+  if (!location.hash.includes('access_token') && !location.hash.includes('error=')) return null;
+  const h = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(history.state, '', location.pathname);
+  if (h.get('error')) { toast('Google sign-in cancelled'); return null; }
+  gToken = { token: h.get('access_token'), exp: Date.now() + (parseInt(h.get('expires_in') || '3600', 10) * 1000) };
+  try { sessionStorage.setItem('podGoogle', JSON.stringify(gToken)); } catch {}
+  let resume = null;
+  try { resume = JSON.parse(localStorage.getItem('podResume') || 'null'); localStorage.removeItem('podResume'); } catch {}
+  return resume;
+}
+class YTError extends Error {}
+async function ytCall(method, path, params, body) {
+  if (!gToken || gToken.exp < Date.now() + 30e3) { const e = new YTError('Sign in needed'); e.needsLogin = true; throw e; }
+  const u = new URL('https://www.googleapis.com/youtube/v3/' + path);
+  for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+  const r = await fetch(u, { method, headers: { Authorization: 'Bearer ' + gToken.token, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 204) return {};
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const reason = ((j.error && j.error.errors) || [])[0] || {};
+    const e = new YTError(decodeHtml((j.error && j.error.message) || 'HTTP ' + r.status).replace(/<[^>]+>/g, ''));
+    e.status = r.status; e.reason = reason.reason;
+    if (r.status === 401) { gToken = null; e.needsLogin = true; }
+    if (reason.reason === 'quotaExceeded' || reason.reason === 'dailyLimitExceeded') e.quota = true;
+    throw e;
+  }
+  return j;
+}
+let syncing = false;
+async function syncPlaylist(p) {
+  if (syncing) return toast('Already syncing…');
+  if (!S.settings.googleClientId) return googleSetupHelp();
+  if (!gToken) return googleLogin({ action: 'sync', id: p.id });
+  syncing = true;
+  p.ytItems = p.ytItems || {};
+  try {
+    if (p.ytId) { // still there?
+      const chk = await ytCall('GET', 'playlists', { part: 'id', id: p.ytId });
+      if (!(chk.items || []).length) { p.ytId = null; p.ytItems = {}; }
+    }
+    if (!p.ytId) {
+      const r = await ytCall('POST', 'playlists', { part: 'snippet,status' },
+        { snippet: { title: p.title, description: 'Made with Pod' }, status: { privacyStatus: 'private' } });
+      p.ytId = r.id; p.ytTitle = p.title; await savePls();
+    } else if (p.ytTitle !== p.title) {
+      await ytCall('PUT', 'playlists', { part: 'snippet' }, { id: p.ytId, snippet: { title: p.title, description: 'Made with Pod' } });
+      p.ytTitle = p.title; await savePls();
+    }
+    const gone = Object.keys(p.ytItems).filter(v => !p.tracks.includes(v));
+    for (const v of gone) {
+      if (p.ytItems[v] !== 'skip') { try { await ytCall('DELETE', 'playlistItems', { id: p.ytItems[v] }); } catch (e) { if (e.status !== 404) throw e; } }
+      delete p.ytItems[v]; await savePls();
+    }
+    const todo = p.tracks.filter(v => !p.ytItems[v]);
+    let done = 0;
+    for (const v of todo) {
+      toast(`Syncing ${p.title}: ${++done}/${todo.length}`, 60000);
+      try {
+        const r = await ytCall('POST', 'playlistItems', { part: 'snippet' }, { snippet: { playlistId: p.ytId, resourceId: { kind: 'youtube#video', videoId: v } } });
+        p.ytItems[v] = r.id;
+      } catch (e) {
+        if (e.status === 404 || e.status === 400) { p.ytItems[v] = 'skip'; toast('Skipped one unavailable song'); }
+        else throw e;
+      }
+      await savePls();
+    }
+    p.syncedAt = Date.now(); await savePls(); buildModel(); refreshAll();
+    toast(`✓ ${p.title} is on YT Music (Library → Playlists)`, 4000);
+  } catch (e) {
+    await savePls(); buildModel(); refreshAll();
+    if (e.needsLogin) { syncing = false; return googleLogin({ action: 'sync', id: p.id }); }
+    if (e.quota) toast('YouTube’s daily limit is used up (about 190 songs a day). Sync again tomorrow — it continues where it stopped.', 7000);
+    else toast('YT Music sync failed: ' + e.message, 6000);
+  } finally { syncing = false; }
+}
+function googleSetupHelp() {
+  sheet('One-time setup: connect YouTube Music', [
+    { label: 'I have a Client ID — paste it', run: () => formSheet('Google OAuth Client ID', [{ key: 'c', label: 'Ends with .apps.googleusercontent.com', value: S.settings.googleClientId }], v => {
+      S.settings.googleClientId = v.c.trim(); save.settings(); refreshAll(); if (v.c) toast('Saved — now tap Sync again');
+    }) },
+    { label: 'Show me how (setup guide)', run: () => window.open('https://github.com/RomeoDuek/music-pod#playlists--sync-to-youtube-music', '_blank', 'noopener') }
+  ]);
+}
+async function resumeAfterLogin(resume) {
+  if (!resume) return;
+  const p = myPl(resume.id); if (!p) return;
+  if (resume.action === 'sync') syncPlaylist(p);
+  if (resume.action === 'delete') deleteMyPlaylist(p, true);
+}
+
+async function moveTrack(p, id, dir) {
+  const j = p.tracks.indexOf(id), k = j + dir;
+  if (j < 0 || k < 0 || k >= p.tracks.length) return;
+  [p.tracks[j], p.tracks[k]] = [p.tracks[k], p.tracks[j]];
+  await savePls(); refreshAll();
+}
+function myPlaylistScreen(id) {
+  return {
+    title: (myPl(id) || {}).title || 'Playlist', key: 'my:' + id,
+    build(node) {
+      const p = myPl(id); if (!p) return;
+      this.title = p.title;
+      const tracks = p.tracks.map(v => M.songs.get(v)).filter(Boolean);
+      const dirty = plDirty(p);
+      const status = !p.ytId ? 'Not on YT Music yet' : dirty ? 'Changes not synced' : '✓ Synced to YT Music';
+      const s = scrollArea(node);
+      const cover = (tracks.find(t => t.thumb) || {}).thumb;
+      s.append(el('div', { class: 'hero' }, img(cover),
+        el('div', {}, el('div', { class: 't', dir: 'auto' }, p.title),
+          el('div', { class: 'sub' }, plural(tracks.length, 'song') + ' · ' + status),
+          el('div', { class: 'btns' },
+            el('button', { class: 'pbtn', onclick: () => playMyPlaylist(p) }, '▶ Play'),
+            el('button', { class: 'pbtn' + (dirty ? '' : ' alt'), onclick: () => syncPlaylist(p) }, dirty ? '⟳ Sync' : '⟳'),
+            el('button', { class: 'pbtn alt', onclick: () => myPlaylistActions(p) }, '•••')))));
+      if (!tracks.length) s.append(el('div', { class: 'empty' }, 'Empty. Long-press any song or album → “Add to playlist”.'));
+      const ctx = p.ytId ? { type: 'playlist', id: p.ytId } : null;
+      tracks.forEach((t, i) => s.append(row({ num: i + 1, title: t.title, art: t.thumb, sub: joinArtists(t.artists), val: fmtDur(t.duration),
+        onTap: () => playSong(t, ctx),
+        onLong: () => sheet(t.title, [
+          { label: '▶  Play', run: () => playSong(t, ctx) },
+          i > 0 && { label: '↑  Move up', run: () => moveTrack(p, t.id, -1) },
+          i < tracks.length - 1 && { label: '↓  Move down', run: () => moveTrack(p, t.id, 1) },
+          { label: '✕  Remove from playlist', run: async () => { p.tracks = p.tracks.filter(v => v !== t.id); await savePls(); buildModel(); refreshAll(); } }
+        ]) })));
+      if (tracks.length && p.ytId) s.append(el('div', { class: 'note' }, 'Song order changes here aren’t sent to YT Music — new songs are added at the end.'));
+    }
+  };
+}
+
+/* =========================================================
    Boot
    ========================================================= */
 const THEMES = [
@@ -1480,9 +1705,11 @@ function themePicker() {
   try { await loadState(); } catch (e) { console.error(e); toast('Storage unavailable — data won’t be saved'); }
   applyTheme();
   buildModel();
+  const resume = handleGoogleReturn();
   history.replaceState({ depth: 1 }, '');
   push(homeScreen(), { animate: false });
   syncCatalog().then(watchPending);
+  if (resume) setTimeout(() => resumeAfterLogin(resume), 400);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 })();

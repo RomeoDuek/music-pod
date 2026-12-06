@@ -100,6 +100,33 @@ Then use **Add Music**:
 
 ---
 
+## Playlists & sync to YouTube Music
+
+Build playlists in Pod: **Music → Playlists → ＋ New playlist**, then long-press any song or album → **Add to playlist…**. Tap **⟳ Sync** in a playlist to create it on your YouTube account. It then shows up in **YT Music → Library → Playlists**, and **▶ Play** in Pod plays it there.
+
+### One-time setup (about 10 minutes, phone or computer)
+
+Google requires every app that edits your playlists to have its own "Client ID". It's free:
+
+1. Open https://console.cloud.google.com/ and create a project (top bar → **New project** → name it `Pod`).
+2. **APIs & Services → Library**, search for **YouTube Data API v3**, then **Enable**.
+3. **Google Auth Platform → Branding** (or "OAuth consent screen"): App name `Pod`, your email as the support and developer contact, then **Save**.
+4. **Audience**: leave it as **External / Testing**, and under **Test users** add your own Gmail address.
+5. **Clients → Create client** → type **Web application**:
+   - **Authorized JavaScript origins:** `https://romeoduek.github.io`
+   - **Authorized redirect URIs:** `https://romeoduek.github.io/music-pod/`
+   - **Create**, then copy the **Client ID** (it ends with `.apps.googleusercontent.com`).
+6. In Pod: **Settings → Google Client ID** → paste it.
+
+On the first sync, Google shows a "Google hasn't verified this app" warning, because the app is yours and in testing mode. Tap **Continue**.
+
+### Limits
+
+- YouTube allows about **190 added songs per day** per project. A bigger sync stops politely and continues from the same point when you tap Sync the next day.
+- Sign-in lasts about an hour. After that, Pod sends you to Google again for one tap.
+- Changing song order inside Pod isn't sent to YT Music. New songs are added at the end. Removed songs are removed there too.
+- Playlists are created as **private**.
+
 ## Using Pod
 
 | Action | What it does |

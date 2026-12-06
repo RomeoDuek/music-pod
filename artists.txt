@@ -1,2 +1,18 @@
 # One artist per line, exactly as YT Music shows the name.
 # Lines starting with # are ignored.
+Guns N' Roses
+Eric Clapton
+טונה
+רביד פלוטניק
+Led Zeppelin
+NF
+Queen
+Pink Floyd
+Radiohead
+Eminem
+Gary Moore
+Imagine Dragons
+Tim Minchin
+Arctic Monkeys
+The Score
+Twenty One Pilots

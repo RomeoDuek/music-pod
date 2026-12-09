@@ -148,6 +148,27 @@ class Exporter:
                 if t.get("videoId") and t.get("isAvailable", True) is not False
             ],
         }
+        # The album page can list different video ids than the album's own playlist, and YT Music plays the
+        # playlist. Take the tracks from the playlist so "play this song, then the rest of the album" works.
+        pid = slim["playlistId"]
+        if pid:
+            try:
+                pl = self.yt.get_playlist(pid, limit=None)
+                ptracks = [t for t in (pl.get("tracks") or []) if t.get("videoId")]
+                if ptracks:
+                    slim["tracks"] = [
+                        {
+                            "videoId": t["videoId"],
+                            "title": t.get("title"),
+                            "artists": t.get("artists"),
+                            "duration_seconds": t.get("duration_seconds"),
+                            "trackNumber": i + 1,
+                            "thumbnails": t.get("thumbnails"),
+                        }
+                        for i, t in enumerate(ptracks)
+                    ]
+            except Exception as e:
+                log(f"  ! album playlist {pid}: {e} (keeping the album page's track list)")
         self.cache[browse_id] = slim
         time.sleep(self.delay)
         return slim
@@ -191,7 +212,13 @@ class Exporter:
             if top_id.startswith("VL"):
                 top_id = top_id[2:]
             top_tracks = []
-            for t in top.get("results") or []:
+            top_items = top.get("results") or []
+            if top_id:  # same id mismatch as albums: use the playlist's own tracks
+                try:
+                    top_items = (yt.get_playlist(top_id, limit=10).get("tracks") or [])[:10] or top_items
+                except Exception as e:
+                    log(f"  ! top songs for {name}: {e}")
+            for t in top_items:
                 tr = self.add_track(t, fromTop=True)
                 if tr:
                     top_tracks.append(tr["id"])

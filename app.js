@@ -348,11 +348,12 @@ const recentKey = x => (x.addedAt ? -x.addedAt : (x.rank != null ? x.rank : 1e9)
 const YTM_PKG = 'com.google.android.apps.youtube.music';
 const isAndroid = /Android/i.test(navigator.userAgent);
 
-function ytmUrl({ v, list, browse }) {
+function ytmUrl({ v, list, browse, index }) {
   if (browse) return 'https://music.youtube.com/browse/' + encodeURIComponent(browse);
   const q = new URLSearchParams();
   if (v) q.set('v', v);
   if (list) q.set('list', list);
+  if (list && index) q.set('index', index); // position fallback in case the song id isn't found in the list
   return 'https://music.youtube.com/watch?' + q.toString();
 }
 function intentUrl(https) {
@@ -376,10 +377,11 @@ function recordPlay(r) {
 function playSong(s, ctx) {
   // ctx: {type:'album'|'playlist', id} -> keep playing that list after the song
   let list;
-  if (ctx && ctx.type === 'album') list = (M.albums.get(ctx.id) || {}).playlistId;
+  let index;
+  if (ctx && ctx.type === 'album') { const al = M.albums.get(ctx.id) || {}; list = al.playlistId; const i = (al.tracks || []).indexOf(s.id); if (i >= 0) index = i + 1; }
   else if (ctx && ctx.type === 'playlist') list = ctx.id;
   else if (S.settings.continueMode === 'album' && s.albumId) list = (M.albums.get(s.albumId) || {}).playlistId;
-  openInYTM({ v: s.id, list }, { type: 'song', id: s.id });
+  openInYTM({ v: s.id, list, index }, { type: 'song', id: s.id });
 }
 function playAlbum(a) {
   if (a.playlistId) return openInYTM({ list: a.playlistId }, { type: 'album', id: a.id });

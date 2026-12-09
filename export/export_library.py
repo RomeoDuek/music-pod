@@ -368,6 +368,8 @@ def main():
                     help="text file with one artist name per line (default: artists.txt if it exists)")
     ap.add_argument("--singles", action="store_true", help="also add singles & EPs of listed artists")
     ap.add_argument("--no-library", action="store_true", help="skip your YT Music library, only use artists.txt")
+    ap.add_argument("--location", default=os.environ.get("YTM_LOCATION", "IL"),
+                    help="country code whose YT Music catalogue to use (default IL); empty for the server's own")
     args = ap.parse_args()
 
     artists_file = args.artists or ("artists.txt" if os.path.exists("artists.txt") else None)
@@ -389,7 +391,9 @@ def main():
         yt = YTMusic(args.auth)
     else:
         log("• No login file — exporting only the artists from your list (no library, likes or playlists).")
-        yt = YTMusic()
+        # Ask for the country you listen from: track ids differ between regions, and a song id from
+        # another region isn't found inside your album playlist (YT Music then starts the album from track 1).
+        yt = YTMusic(location=args.location) if args.location else YTMusic()
 
     here = os.path.dirname(os.path.abspath(args.out))
     ex = Exporter(yt, args.limit, args.albums, os.path.join(here, ".album_cache.json"), args.delay)

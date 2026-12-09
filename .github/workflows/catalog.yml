@@ -36,8 +36,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .album_cache.json
-          key: album-cache-${{ github.run_id }}
-          restore-keys: album-cache-
+          key: album-cache-il-${{ github.run_id }}
+          restore-keys: album-cache-il-
 
       - name: Build catalog.json
         if: steps.check.outputs.has == '1'
